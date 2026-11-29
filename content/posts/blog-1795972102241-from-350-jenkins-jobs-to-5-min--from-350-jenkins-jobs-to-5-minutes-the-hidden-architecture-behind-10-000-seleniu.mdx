@@ -1,0 +1,256 @@
+---
+id: blog-1795972102241-from-350-jenkins-jobs-to-5-min
+title: "From 350 Jenkins Jobs to 5 Minutes: The Hidden Architecture Behind 10,000 Selenium Sessions"
+slug: from-350-jenkins-jobs-to-5-minutes-the-hidden-architecture-behind-10-000-seleniu
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "From 350 Jenkins jobs to 1,000 UI tests in 5 minutes: how ephemeral nodes, Redis TTLs, and circuit breakers scale Selenium Grid to 10,000 sessions reliably."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Expedia Group incident report
+    url: "https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1"
+    type: article
+  - title: SeleniumHQ Selenium source repository
+    url: "https://github.com/SeleniumHQ/selenium"
+    type: documentation
+  - title: "Kubernetes documentation: Horizontal Pod Autoscaling"
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: "Kubernetes documentation: Resource Quotas"
+    url: "https://kubernetes.io/docs/concepts/policy/resource-quotas/"
+    type: documentation
+  - title: "Kubernetes documentation: Pod Disruption Budgets"
+    url: "https://kubernetes.io/docs/tasks/run-application/configure-pdb/"
+    type: documentation
+  - title: Redis article on Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Prometheus monitoring system source repository
+    url: "https://github.com/prometheus/prometheus"
+    type: documentation
+  - title: Circuit breaker design pattern on Wikipedia
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: "Amazon EKS documentation: What is Amazon EKS?"
+    url: "https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html"
+    type: documentation
+  - title: "Kubernetes documentation: Init Containers"
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/init-containers/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+Until 2014, Expedia Group's roughly 9,000 UI automation tests were trapped inside 350+ Jenkins jobs, with browsers opening directly on Jenkins executors and a full regression cycle taking most of a day [1]. Then the team flipped the model: 90+ hubs began creating, using, and terminating 4,500+ nodes every day, while 1,000 UI tests finished in 5 minutes [1]. That is not a tooling tweak; it is a completely different philosophy about what a test node even is. The same philosophy is what makes 10,000 concurrent Selenium sessions, 99.9% uptime, and zero memory leaks possible — and the details are where most designs quietly fall apart.
+
+---
+
+> ### Real-World Case — Expedia Group
+>
+> Until 2014, Expedia's ~9,000 UI automation tests ran across 350+ Jenkins jobs, with browsers opening directly on Jenkins executors. Each executor could handle only a few browsers, stale browser processes hung executors and made them unusable, and a full regression cycle took most of a day.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Scale Selenium test execution to true parallelism without indefinitely accumulating idle or leaked browser nodes, while keeping the infrastructure cost low enough to justify on-demand scaling for every team's CI/CD pipeline. |
+> | **Solution** | Built 'Distributed Automation' on SeleniumGridScaler + AWS EC2: ephemeral hubs create and terminate browser nodes on demand, each c5.xlarge node packs 15 concurrent Chrome/Firefox sessions, and the hub self-terminates nodes based on idle time and per-second billing. Later evolved into 'DA Kube' using Kubernetes, Docker, Helm and Traefik. |
+> | **Outcome** | Cut 1,000 UI tests to 5 minutes; 90+ hubs now create, use and terminate 4,500+ nodes every day. One c5.xlarge costs half the equivalent fleet of t2.small instances and saves 14 IP addresses per 15 tests. |
+> | **Lesson** | Treat browser nodes as disposable cattle, not pets: packing many sessions onto a few beefy, short-lived instances and killing them on idle beats one-test-per-small-VM, and solves stale-browser/leak problems at the same time. |
+
+---
+
+## Hook — The browser that refused to die at 3 a.m.
+
+The build looked fine. Then browser number 47 refused to close. Sound familiar? Across many teams, a UI regression run starts clean and ends with a graveyard of zombie Chrome processes clinging to Jenkins executors like barnacles [1]. Each stuck browser quietly eats memory, and by morning the executor is a museum piece: technically alive, practically useless. The stakes are refreshingly simple here — if the test fleet stalls, the release stalls with it. So what turns a reliable browser into a slow-motion incident, and why does adding more machines often make things worse? The answer starts with one mistaken assumption about what a node really is.
+
+## Problem — Browsers are not stateless workers
+
+Building on that stuck browser, the core pain is that a Selenium node is not a function you can simply call again. A real browser holds processes, profile directories, sockets, and memory that outlive a single test when nobody cleans up. Consequently, static Jenkins executors hit a ceiling fast: each one hosts only a few browsers before contention turns a five-minute suite into a half-day slog [1]. Now scale that pain to the target of 10,000 concurrent sessions.
+
+- Throughput math: 10,000 sessions / 50 sessions per node = 200 nodes minimum, before any buffer.
+- Memory math: 200 nodes × 2GB = 400GB baseline; add a 30% buffer and the cluster needs roughly 520GB.
+- Latency target: P99 session initiation under 2 seconds, which turns regional load balancing from nice-to-have into hard requirement.
+- Availability target: 99.9% uptime allows about 8.8 hours of downtime per year; one bad cleanup bug can burn that budget in a single afternoon.
+
+⚠️ Watch Out: Many developers treat memory leaks as a garbage-collection problem, but in browser grids the leak is usually an orphaned process or stale profile volume that no garbage collector can see.
+
+Here is the thing though: throwing more nodes at the problem does not fix orphaned sessions — it just gives the leak more places to hide. What if nodes were disposable by design?
+
+## Real-World Case — Expedia Group
+
+That disposable-node idea is exactly what Expedia Group proved in production. Until 2014, roughly 9,000 UI automation tests lived across 350+ Jenkins jobs, with browsers opened directly on Jenkins executors, and a full regression cycle consumed most of a day [1]. Each executor could handle only a few browsers, and stale browser processes hung executors so badly that they became unusable [1]. The team replaced permanent capacity with ephemeral capacity: 90+ hubs now create, use, and terminate 4,500+ nodes every day, and 1,000 UI tests finish in 5 minutes [1]. The economics flipped too — a single c5.xlarge cost half the equivalent fleet of t2.small instances and saved 14 IP addresses per 15 tests [1].
+
+🔥 Hot Take: The real breakthrough was not a faster browser; it was deciding that a node's default state is gone, not running. But how does a fleet that constantly disappears still hit 99.9% uptime? That question drives the architecture.
+
+## Deep Dive — The anatomy of a self-healing grid
+
+Building on Expedia's ephemeral nodes, the design becomes a set of contracts rather than a pile of scripts. Start with the hub-node pattern: a central control plane backed by Kubernetes StatefulSets spreads browser nodes across multiple availability zones [2]. Stateful identity matters for the brain, while browser workers stay stateless and replaceable. 💡 Insight: Keep the control plane stable and the hands disposable — that split is what makes recovery boring.
+
+Session state lives outside the browser in a Redis cluster with TTL-based expiration, connection pooling, and automatic cleanup [6]. When a session's TTL lapses, the key disappears whether or not the test ended politely. Each pod carries CPU and memory limits — 2GB RAM and 1 CPU per node — and horizontal pod autoscaling reacts to queue depth instead of raw CPU [3][4]. Consequently, a burst of 10,000 queued sessions expands the fleet before browsers start timing out.
+
+Reliability needs its own machinery. HTTP /status health checks run every 10 seconds, and three consecutive failures pull a node from rotation immediately. Circuit breakers isolate a failing node for a 30-second recovery window, a pattern borrowed from resilience engineering [8]. Network partitions are handled with leader election to prevent split-brain, while Pod Disruption Budgets preserve at least 85% capacity during voluntary evictions [5]. Zero-day failures get canary deployments with traffic splitting for new node versions.
+
+Memory hygiene deserves its own paragraph. Weekly rolling restarts, alerts at 80% memory, and tuned garbage collection handle gradual drift. Init containers remove stale Docker volumes before a pod starts serving traffic [10], and Redis key expiration scans run every 5 minutes to sweep forgotten sessions. Prometheus scrapes memory trends and session duration metrics, feeding Grafana dashboards that make leaks visible before they become incidents [7]. Managed Kubernetes services such as EKS lower the operational floor for multi-AZ clusters [9].
+
+| Decision | Option A | Option B | Real tradeoff |
+|---|---|---|---|
+| Session state | Redis with TTL [6] | In-memory on node | TTL survives node death; in-memory is faster but evaporates |
+| Scaling signal | Queue depth [3] | CPU utilization | Queue depth anticipates load; CPU reacts after users feel pain |
+| Node lifecycle | Ephemeral pods | Long-lived Jenkins executors [1] | Ephemeral prevents leaks; long-lived preserves warm caches |
+| Failure policy | Circuit breaker plus 30s quarantine [8] | Retry immediately | Breaker protects the grid; blind retries amplify outages |
+
+🎯 Key Point: Every component here has one job — make a failed session cheap to forget. When would that actually be used? Any team running more than a few hundred UI tests per day, or any pipeline where a stuck browser blocks a release, should treat this as baseline infrastructure rather than over-engineering.
+
+⚠️ Watch Out: Do not skip resource quotas [4]; without them, one runaway browser can starve every other pod on the node. But wait, it gets better — the same controls that prevent starvation also make autoscaling predictable.
+
+## Workflow — From click to cleanup
+
+With the pieces defined, the request journey becomes a repeatable loop. The Mermaid diagram below traces that journey from a test trigger, through the hub, across zones, and back to teardown.
+
+1. A CI job requests a session; regional load balancing routes the request to the nearest healthy hub [9].
+2. The hub checks the queue and asks the autoscaler for capacity when depth crosses the threshold [3].
+3. Redis receives a session key with a TTL before any browser launches, so abandonment cannot strand resources [6].
+4. A browser pod starts inside its CPU and memory quota, with an init container clearing stale volumes first [4][10].
+5. Every 10 seconds the hub polls /status; three misses trip the circuit breaker and quarantine the node for 30 seconds [8].
+6. Prometheus scrapes memory and duration metrics; Grafana surfaces 80% memory trends long before the OOM killer shows up [7].
+7. On completion — or TTL expiry — the session key is deleted, the node is drained, and the pod is replaced on the next scale event.
+
+Therefore, the grid never depends on a developer remembering to close a browser. Network partitions trigger leader election, and Pod Disruption Budgets keep at least 85% capacity during rolling updates [5]. The result is a system where failure is routine maintenance, not an outage. Ready to see the smallest version of that logic in code?
+
+## Code Example — A janitor that never sleeps
+
+Building on that teardown loop, here is the smallest production-grade janitor that could run beside a hub. The same implementation is provided in the codeExample field.
+
+```python
+import os
+import time
+
+import redis
+import requests
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis-grid:6379/0")
+NODE_TIMEOUT_SECONDS = 30
+SESSION_TTL_SECONDS = 900
+FAILURE_THRESHOLD = 3
+
+store = redis.Redis.from_url(REDIS_URL, decode_responses=True, socket_timeout=2)
+
+def register_session(session_id, node_url):
+    # TTL makes every session self-expiring, even if the caller dies mid-test
+    store.setex(f"grid:session:{session_id}", SESSION_TTL_SECONDS, node_url)
+    store.hincrby("grid:node:load", node_url, 1)
+
+def report_health(node_url):
+    try:
+        response = requests.get(f"{node_url}/status", timeout=2)
+        healthy = response.status_code == 200
+    except requests.RequestException:
+        healthy = False
+    key = f"grid:health:{node_url}"
+    # A healthy probe resets the counter; three misses trip the breaker
+    failures = 0 if healthy else int(store.get(key) or 0) + 1
+    store.setex(key, NODE_TIMEOUT_SECONDS, failures)
+    if failures >= FAILURE_THRESHOLD:
+        store.sadd("grid:quarantined", node_url)
+        store.hset("grid:node:load", node_url, 0)
+    return healthy
+
+def reap_stale_sessions():
+    # Scan the keyspace in batches so cleanup never blocks the hub
+    quarantined = store.smembers("grid:quarantined")
+    removed = 0
+    for key in store.scan_iter(match="grid:session:*", count=500):
+        if store.get(key) in quarantined:
+            store.delete(key)
+            removed += 1
+    return removed
+
+if __name__ == "__main__":
+    # A real deployment runs this loop as a sidecar next to the hub
+    while True:
+        for node in ("http://node-a:4444", "http://node-b:4444"):
+            report_health(node)
+        reap_stale_sessions()
+        time.sleep(5)
+```
+
+Step 1 defines policy: sessions expire after 900 seconds and a node is quarantined after three consecutive failed health checks. Step 2 registers a session with setex, which attaches the TTL atomically — no separate cleanup job needed [6]. Step 3 probes /status with a 2-second timeout; exceptions count as failures, because a timeout is just a slow lie. Step 4 resets the counter on success and increments it on failure, with a 30-second TTL so old failures decay naturally instead of poisoning a node forever. Step 5 adds the node to a quarantined set and zeroes its load counter. Step 6 scans session keys in batches and deletes any bound to a quarantined node.
+
+💡 Insight: Redis TTLs are doing the work that a dozen cron jobs would otherwise attempt — and they never forget to run. In production, pair this with an init container for stale volumes and a Prometheus exporter for the counters [7][10].
+
+## Lessons Learned — The five things that actually matter
+
+Looking back at the Jenkins executors that opened this story, the transformation is less about Selenium and more about discipline. Here are the battle scars worth keeping.
+
+- Measure in sessions, not servers: 10,000 concurrent sessions means 200 nodes at 50 each, so capacity planning starts with math, not gut feel.
+- Treat memory as a trend: alerts at 80%, rolling restarts weekly, and dashboards from Prometheus turn leaks into graphs you can act on [7].
+- Make cleanup unconditional: TTL expiration and init containers beat polite teardown every time, because tests crash [6][10].
+- Isolate fast, recover deliberately: a 30-second circuit breaker window beats a thousand retries that hammer a dying node [8].
+- Protect the fleet during change: Pod Disruption Budgets at 85% and canary traffic splitting keep upgrades from becoming outages [5].
+
+⚠️ Watch Out: The most common mistake is scaling before adding TTLs and quotas; that simply multiplies leaks by the number of pods [3][4]. Many developers discover this the hard way when a quick autoscaling rollout triples the cloud bill.
+
+🔥 Hot Take: 99.9% uptime is not achieved by preventing failure — it is achieved by making failure boring, frequent, and cheap.
+
+🎯 Key Point: If one sentence needs to survive a team meeting, use this: a browser node should be disposable from the moment it is born.
+
+---
+
+## Selenium Grid Session Flow
+
+```mermaid
+flowchart LR
+    A["CI test request"] --> B["Regional load balancer"]
+    B --> C["Grid hub - leader elected"]
+    C --> D{"Queue depth high?"}
+    D -- yes --> E["Horizontal pod autoscaler"]
+    D -- no --> F["Existing node pool"]
+    E --> F
+    F --> G["Browser pod - 2GB RAM / 1 CPU"]
+    G --> H[("Redis session store with TTL")]
+    H --> S["Session runner"]
+    S --> J{"Session ends or TTL expires?"}
+    J -- yes --> K["Cleanup and pod drain"]
+    J -- no --> L["Prometheus metrics and /status checks"]
+    L --> M{"3 consecutive failures?"}
+    M -- yes --> N["Circuit breaker quarantine 30s"]
+    M -- no --> S
+    N --> F
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+Expedia Group's 350+ Jenkins jobs and day-long regression runs were not fixed by a cleverer browser flag; they were fixed by changing what a node means — ephemeral, plentiful, and cheap to replace [1]. The same idea carries you from 1,000 tests to 10,000 concurrent sessions, from 520GB of planned memory to a grid that quietly replaces its own broken pieces. Tomorrow, audit one thing: find the longest-lived browser process in your pipeline and ask what would happen if it vanished right now. If the answer is that everything stops, TTLs, health checks, and disposable nodes are not a research project — they are your next sprint. One memorable insight to share with your team: reliability is not the absence of broken nodes, it is a grid where nobody notices when one breaks.
+
+---
+
+## References
+
+1. [Expedia Group incident report](https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1) — article
+2. [SeleniumHQ Selenium source repository](https://github.com/SeleniumHQ/selenium) — documentation
+3. [Kubernetes documentation: Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+4. [Kubernetes documentation: Resource Quotas](https://kubernetes.io/docs/concepts/policy/resource-quotas/) — documentation
+5. [Kubernetes documentation: Pod Disruption Budgets](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) — documentation
+6. [Redis article on Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+7. [Prometheus monitoring system source repository](https://github.com/prometheus/prometheus) — documentation
+8. [Circuit breaker design pattern on Wikipedia](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+9. [Amazon EKS documentation: What is Amazon EKS?](https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html) — documentation
+10. [Kubernetes documentation: Init Containers](https://kubernetes.io/docs/concepts/workloads/pods/init-containers/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

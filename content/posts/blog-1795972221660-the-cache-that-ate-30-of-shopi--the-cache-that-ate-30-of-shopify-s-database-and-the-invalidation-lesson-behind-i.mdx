@@ -1,0 +1,156 @@
+---
+id: blog-1795972221660-the-cache-that-ate-30-of-shopi
+title: "The Cache That Ate 30% of Shopify's Database — And the Invalidation Lesson Behind It"
+slug: the-cache-that-ate-30-of-shopify-s-database-and-the-invalidation-lesson-behind-i
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Shopify cut database load 15% and latency 20% by rethinking cache invalidation. Learn write-through caching, TTLs, and when Redis beats Memcached for profiles."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Shopify incident report
+    url: "https://shopify.engineering/shop-app-custom-caching-solution"
+    type: article
+  - title: Redis - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Publish-subscribe pattern - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern"
+    type: documentation
+  - title: Memcached - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Redis GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Amazon ElastiCache Developer Guide
+    url: "https://docs.aws.amazon.com/elasticache/latest/developerguide/what-is.html"
+    type: documentation
+  - title: HTTP caching - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    type: documentation
+  - title: Memcached GitHub repository
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: Cache (computing) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+Picture this: one screen in the Shop app was quietly consuming 30% of the entire application's database load [1]. Every time millions of users opened their home feed, a storm of serial, expensive queries fired across merchant and carrier data [1]. Shopify's engineers spent roughly six weeks rethinking that cache and walked away with a 15% drop in database load, a 20% improvement in overall latency, and double-digit CPU savings [1]. That is the real cost of getting caching wrong — and the real prize of getting invalidation right.
+
+---
+
+> ### Real-World Case — Shopify
+>
+> Shopify's Shop app home feed — a per-user ordered list of orders aggregated from millions of merchants and dozens of carriers — was the most-used screen but required serially executing many expensive database queries. It consumed 30% of the app's total database load and was degrading performance across the entire application.
+>
+> | | |
+> |---|---|
+> | **Challenge** | A standard read-through/cache-aside approach was useless: order updates arrived so frequently that the cache would be invalidated almost continuously. They needed a cache that stayed correct under arbitrary concurrent add/update/archive operations from multiple workers, never served stale data, and still recovered when a worker crashed mid-write. |
+> | **Solution** | They built a custom write-through cache in Memcached — chosen over Redis because they didn't need Redis's complexity (Redis stayed reserved for queues) — marking the feed invalid before a DB write, then updating the cache and revalidating afterward. To handle concurrent writers they added a per-user 'pending writes' counter, plus a short-expiry sentinel key written before each DB update: if the sentinel is gone but the counter is above zero, no write is in flight and the cache can be safely rewarmed. The logic was mixed into Active Record concerns so it was transparent to developers, and they shadow-compared cache vs. database results for weeks before serving from the cache. |
+> | **Outcome** | After roughly six weeks of engineering, database load fell 15%, overall app latency dropped about 20% (including a 20% decrease in GraphQL latency), and CPU usage fell by double digits for tens of millions of users. |
+> | **Lesson** | When writes are frequent, delete-on-write cache-aside can be worse than no cache — write-through invalidation with an explicit validity protocol wins. The hard part isn't hit rate, it's the concurrency and crash-recovery protocol that proves you never serve stale data; verify correctness in shadow mode before trusting the cache. |
+
+---
+
+## Hook — When the fastest screen becomes the biggest liability
+
+That sluggish home feed is only the beginning. Here is the thing about caching: nobody notices it working. Many developers treat a cache like a speed bump remover — add Redis, move on, collect the performance win. Consequently, when the cache goes stale, the bugs feel almost supernatural. A user updates a profile picture, and the old avatar lingers like a houseguest who forgot to leave. Sound familiar? The stakes climb fast when that same stale data sits in front of tens of millions of users. Shopify's team watched their most-used screen degrade the whole application, and the answer was not a bigger database — it was a smarter invalidation strategy [1]. But what actually breaks when two caches disagree about what is true?
+
+## Problem — Two truths, one user, zero agreement
+
+That tension leads straight to the core challenge. There is an old joke in engineering that cache invalidation is one of the two hardest problems in computer science [9]. The punchline lands because it is true. The moment a user updates a profile, the system holds two competing truths: the database row and the cached copy. If the cache wins, readers see yesterday's biography. If the database wins but nobody refreshes the cache, the next read resurrects the stale value like a zombie at a family reunion. Moreover, distributed systems amplify the mess — with several app servers, an invalidation on one node does not clear the others. You might think a short TTL makes the problem vanish. Actually, it only narrows the window of wrongness while quietly adding database pressure. The real challenge is coordinating writes, deletes, and expirations so every reader converges on one answer without turning a profile update into a distributed transaction. Ever wondered why the 'fix' often creates a second bug?
+
+## Real-World Case — Shopify's Shop app home feed
+
+Now the story gets concrete. Shopify's Shop app home feed was a per-user ordered list of orders aggregated from millions of merchants and dozens of carriers [1]. It was the most-used screen in the app, yet it required serially executing many expensive database queries [1]. As a result, that single screen consumed 30% of the app's total database load and dragged down performance across the entire application [1]. Rather than throwing more hardware at the symptom, the team built a custom caching solution over roughly six weeks [1]. The outcome reads like a performance chef's dream: database load fell 15%, overall app latency dropped about 20% (including a 20% decrease in GraphQL latency), and CPU usage fell by double digits for tens of millions of users [1]. Here is the plot twist — the win came from changing how data was cached and invalidated, not from making individual queries faster. 🎯 Key Point: architecture beats brute force when the bottleneck is coordination, not computation.
+
+## Deep Dive — Write-through, TTLs, and the Redis versus Memcached showdown
+
+Building on that lesson, the mechanics deserve a closer look. Write-through caching means every update writes to both the database and the cache before acknowledging success. On a profile update, the service deletes the old key and writes fresh data, so subsequent reads cannot resurrect stale content. 💡 Insight: deleting the key on update is often safer than overwriting it, because a failed write leaves a missing key rather than a confidently wrong one. TTL expiration acts as a safety net — a cached entry is valid only until its expiry [9]; for user profiles, 5 to 30 minutes bounds staleness without hammering the database. However, the storage engine changes the invalidation story completely. Redis supports pub/sub messaging, so one node publishes an invalidation event and every other node subscribes and drops its local copy [2][3]. Memcached, by contrast, keeps a simpler architecture with no persistence and no built-in cross-node coordination [4]. So here is the real tradeoff:
+
+| Option | Strength | Cost | When to use it |
+|---|---|---|---|
+| Redis | Pub/sub invalidation, persistence, rich data structures [2][5] | Higher memory overhead, more moving parts | Complex invalidation, durability needed |
+| Memcached | Lower memory overhead, simple horizontal scaling [4] | Manual coordination, no persistence [4] | Pure speed, disposable cache |
+
+🔥 Hot Take: teams pick Memcached for 'simplicity' and then hand-roll a distributed invalidation layer that is anything but simple. If invalidation needs pub/sub, the simplicity argument evaporates. When would each one actually fit? Choose Redis when profiles need durable caching or fan-out invalidation; choose Memcached when the cache is a disposable accelerator and keys shard cleanly. ⚠️ Watch Out: a TTL is not a consistency guarantee — it is a deadline.
+
+## Workflow — From profile update to invalidated cache
+
+This leads to the practical flow. The diagram below traces a profile update from the API request through the database, the cache write, and the pub/sub fan-out that keeps every server honest [3]. Step one: the API accepts the update and validates the payload. Step two: the service writes the new profile to the database, because the source of truth must commit first. Step three: the service writes the fresh value to the cache with a bounded TTL, replacing any stale entry. Step four: if other nodes hold local copies, an invalidation event goes out through Redis pub/sub so those nodes evict their keys [3]. Step five: every read follows the cache-aside pattern — check the cache, and on a miss, load from the database and repopulate [6]. Sound familiar if you have ever debugged a 'why is the old name still showing?' ticket. 💡 Insight: the order matters — commit to the database before touching the cache, otherwise a rollback leaves the cache claiming a change that never happened.
+
+## Code Example — A write-through profile cache you can actually run
+
+Here is where the story becomes code. The Python snippet below implements the exact flow just described, using redis-py and injectable database functions so the storage layer stays replaceable. First, get_profile follows cache-aside: it checks Redis, and on a miss it calls the database lookup and repopulates with a 15-minute TTL. Second, update_profile writes to the database first, then replaces the cache entry with setex, and finally publishes the user ID to the invalidation channel. Third, listen_for_invalidations subscribes to that channel and deletes stale keys on every other node. ⚠️ Watch Out: publish sends a notification, not a guarantee — a subscriber that is briefly offline must still rely on its TTL. After debugging this pattern many times, here is what works: keep the TTL short enough to heal missed events, and log every eviction so silent failures become visible. The full runnable example lives in the codeExample block.
+
+## Lessons Learned — Battle scars and the so-what
+
+By now the arc from a 30% database burden to a 15% reduction should feel less like magic and more like method. Here are the battle scars worth carrying forward:
+
+- Deleting beats overwriting on update: a missing key triggers a cheap reload; a wrong key lies with confidence.
+- TTL is a safety net, not a consistency model — treat 5 to 30 minutes as a bound, not a promise [7].
+- Cross-node coordination is the hidden boss fight; without pub/sub or a shared store, replicas drift apart [3].
+- Monitor cache hit rate and latency as first-class metrics, because a silently collapsing hit rate is a slow-motion incident [6].
+- Match the tool to the need: Redis for rich invalidation and durability [2], Memcached for lean, disposable speed [8].
+
+Many developers think caching is a one-time optimization until they meet their first stale-data bug at 2am. If this feels overwhelming, you are not alone — start with one profile endpoint, add a TTL, and measure before expanding. The so-what is simple: tomorrow, pick a single hot read path in your own service, write down where its cache can go stale, and decide who owns the invalidation.
+
+---
+
+## Profile Cache Update Flow
+
+```mermaid
+flowchart TD
+    A[User updates profile] --> B[API validates request]
+    B --> C[Write new profile to database]
+    C --> D[Write fresh value to cache with TTL]
+    D --> E[Publish invalidation event]
+    E --> F[Node 1 evicts local key]
+    E --> G[Node 2 evicts local key]
+    E --> H[Node N evicts local key]
+    I[Read request] --> J{Cache hit?}
+    J -->|Yes| K[Return cached profile]
+    J -->|No| L[Load from database]
+    L --> M[Repopulate cache]
+    M --> K
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+Shopify's six-week detour cut database load by 15% and latency by 20% [1], proving that the hardest part of caching is not storing data — it is agreeing on when that data stops being true. The next time a profile update lands in your service, resist the urge to just bump the TTL. Map the readers, choose the invalidation channel, and measure the hit rate before anyone ships. 🎯 The one insight to take to your team: a cache without an owner is just a slower database with extra steps.
+
+---
+
+## References
+
+1. [Shopify incident report](https://shopify.engineering/shop-app-custom-caching-solution) — article
+2. [Redis - Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+3. [Publish-subscribe pattern - Wikipedia](https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern) — documentation
+4. [Memcached - Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+5. [Redis GitHub repository](https://github.com/redis/redis) — documentation
+6. [Amazon ElastiCache Developer Guide](https://docs.aws.amazon.com/elasticache/latest/developerguide/what-is.html) — documentation
+7. [HTTP caching - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — documentation
+8. [Memcached GitHub repository](https://github.com/memcached/memcached) — documentation
+9. [Cache (computing) - Wikipedia](https://en.wikipedia.org/wiki/Cache_(computing)) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

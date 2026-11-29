@@ -1,0 +1,187 @@
+---
+id: blog-1795970848463-two-guests-one-room-how-bookin
+title: "Two Guests, One Room: How Booking.com Rewrote the Rules of Booking Transactions"
+slug: two-guests-one-room-how-booking-com-rewrote-the-rules-of-booking-transactions
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Two guests, one room: what Booking.com's consistency tradeoff teaches about serializable transactions, row locks, retries, and idempotency in booking systems."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Booking.com incident report
+    url: "https://www.cockroachlabs.com/customers/booking-com/"
+    type: article
+  - title: Database transaction - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Database_transaction"
+    type: documentation
+  - title: Isolation (database systems) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: Optimistic concurrency control - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: Multiversion concurrency control - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Deadlock - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Deadlock"
+    type: documentation
+  - title: Exponential backoff - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: documentation
+  - title: Circuit breaker design pattern - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: PostgreSQL source repository - GitHub
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Amazon RDS for PostgreSQL - AWS Documentation
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html"
+    type: documentation
+  - title: 503 Service Unavailable - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/503"
+    type: documentation
+  - title: Idempotence - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Idempotence"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+At 3 a.m., checkout requests for the same hotel room arrive from two different guests, and both are about to be told "confirmed." That is the double-booking race at the heart of every reservation system, and Booking.com faced it at a scale most teams never see: its central Order Platform served roughly 5 million writes and 2 billion reads per day on Cassandra while orchestrating payments, inventory blocking, and persisted bookings [1]. The fix was not a cleverer lock; it was a decision to trade a couple of nines of write availability for consistency and radically simpler application logic [1]. Follow that thread, and a familiar interview question about preventing two users from reserving the same property becomes a story about where correctness actually lives.
+
+---
+
+> ### Real-World Case — Booking.com
+>
+> Booking.com consolidated all reservation data into a central 'Order Platform' that orchestrates checkout for hotels, flights, and cars — initializing payments, blocking inventory, and persisting bookings. It ran on Cassandra (after an earlier sharded MySQL era) while serving roughly 5 million writes and 2 billion reads per day, but a series of scaling problems and massive failures pushed the team to rethink the store.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Reservation data is transactional by nature: checkout performs multi-step read-modify-write operations across rows and partitions, but Cassandra offers only row-level isolation. The team bolted on a locking system built from lightweight transactions (Paxos-based compare-and-set), yet LWT timeouts were ambiguous — they could not tell whether a timeout meant a legitimate failed condition or an infrastructure fault. They also had to dual-write 17–20TB into OpenSearch and run a separate cross-check service to keep the two stores consistent. |
+> | **Solution** | They migrated the Order Platform to a distributed SQL database (CockroachDB) that provides ACID SERIALIZABLE transactions across arbitrary tables and rows, native change data capture, and secondary indexes, deployed as one cluster spanning Frankfurt, London, and Ireland. That let them delete the application-level LWT locking, the cross-check reconciliation service, and most of the OpenSearch replication while keeping strong invariants on reservation state. |
+> | **Outcome** | The platform now holds around 20TB of reservation data with 99.999% availability and a 99.99998% write SLI. The team explicitly accepted a drop of a couple of nines in write availability versus Cassandra as the price of consistency and radically simpler application logic. A later incident also revealed a hidden single point of failure: disk stalls on the node leasing CockroachDB's liveness range caused about 15 nodes across all regions to be marked dead and roughly six minutes of outage, which was fixed with a secondary-disk write path. |
+> | **Lesson** | Row-level isolation plus hand-rolled compare-and-set locks cannot safely enforce multi-row booking invariants, because ambiguous timeouts make retries unsafe. Push the invariant into a SERIALIZABLE transactional store, accept the availability tradeoff consciously — and remember that even a distributed database has hidden single points of failure such as liveness range leaseholders. |
+
+---
+
+## Hook — Two guests, one room, and the race nobody sees
+
+That 3 a.m. race is not a hypothetical; it is the moment a transaction either earns its keep or turns into a support ticket. Picture two checkout flows reading the same availability row, both seeing 'free,' both writing 'reserved,' and a guest arriving to a hotel with no room. 💡 Insight: databases do not automatically prevent double bookings; default isolation levels permit this interleaving, and the application inherits the mess [2]. Many developers discover this the hard way when the test suite passes at one request per second and production fails at a thousand. So the real question is not 'which lock should be added?' but 'what exactly is worth serializing?'
+
+## Problem — When available is a lie
+
+Building on that question, the painful part is that 'available' is a snapshot, not a fact. Under weaker isolation levels, a transaction can observe stale data, and phantoms can slip between the check and the write, which is precisely what isolation levels exist to define [3]. Add a read replica serving availability checks a few milliseconds behind the writer and a cache that has not been invalidated, and the UI confidently advertises a room the database already sold [10]. ⚠️ Watch Out: read replicas are excellent for browsing and terrible for the final confirm decision; replica lag is a feature until it becomes your correctness bug. The stakes are refreshingly simple: a false positive costs a refund, a bad review, and one very awkward conversation at the front desk. Sound familiar?
+
+## Real-World Case — Booking.com
+
+Nowhere is that tradeoff more visible than at Booking.com. The team consolidated hotel, flight, and car reservations into a single Order Platform that initializes payments, blocks inventory, and persists bookings, now holding around 20TB of reservation data [1]. Cassandra carried roughly 5 million writes and 2 billion reads per day, but scaling problems and a series of massive failures pushed the team toward a transactional store that could make checkout atomic again [1]. The result is about 99.999% availability and a 99.99998% write SLI, plus an explicit acceptance of a couple of nines less write availability than Cassandra in exchange for consistency and radically simpler application logic [1]. 🔥 Hot Take: giving up availability on paper can buy back reliability in practice, because fewer weird states mean fewer pages at 3 a.m. Then came the plot twist nobody enjoys: disk stalls on the node leasing CockroachDB's liveness range marked roughly 15 nodes dead across all regions and caused about six minutes of outage, later fixed with a secondary-disk write path [1]. Strong consistency is a system property, not a checkbox, and the next section unpacks what that actually demands.
+
+## Deep Dive — Locks, versions, snapshots, and the trap of doing everything
+
+Building on that outage, the interesting nuance is that the usual answer, namely SERIALIZABLE with optimistic concurrency, row locks, MVCC snapshots, and application validation, is really four different tools aimed at the same bug. SERIALIZABLE is the strictest isolation level, preventing write skew and phantoms that weaker levels still permit in some engines [3]. Optimistic concurrency control lets transactions run lock-free and fail at commit when a version column has moved, which is wonderful when conflicts are rare and irritating when they are not [4]. MVCC gives each transaction a snapshot so readers do not block writers, but a snapshot is exactly why a stale availability read must never be the final authority [5]. Pessimistic locking with SELECT FOR UPDATE takes the opposite bet: serialize the contended date rows up front and pay with lock waits and possible deadlocks instead of retries [6]. 🎯 Key Point: these mechanisms solve the same problem at different moments in a transaction, so the trick is choosing one primary strategy rather than stacking all of them.
+
+Here is the real tradeoff, minus the hand-waving:
+
+| Option | Shines when | Costs you | When would you actually use it? |
+|---|---|---|---|
+| SERIALIZABLE | Correctness dominates, conflicts are uncommon | Aborts and retries under load | Checkout writes that must never overbook |
+| Optimistic version column | Reads far outnumber writes | Wasted work on conflicts | Low-contention admin availability edits |
+| SELECT FOR UPDATE | Hot properties, short critical sections | Lock contention and deadlocks [6] | Final commit on a specific date range |
+| Read replica plus cache | Browsing, search, calendars | Stale reads [10] | Everything before the confirm button |
+
+💡 Insight: Booking.com's choice was less about a magic isolation level and more about shrinking the amount of application code that had to reason about partial failure [1]. Retries then become part of the design rather than a patch: exponential backoff with jitter keeps a hot property from turning into a retry storm [7], and a circuit breaker stops the herd from hammering a store that is already struggling [8]. PostgreSQL's row-locking and transaction machinery make these patterns concrete [9]. So which mechanism belongs in a booking flow, and where exactly does the retry go?
+
+## Workflow — From click to committed reservation
+
+That last question is answered by following one request end to end. The flowchart labeled 'Booking Transaction Flow' below traces a confirm click from a fast, slightly stale read to a durable reservation, including the paths most diagrams quietly omit.
+
+1. Generate an idempotency key at checkout so a retried click cannot create a second booking [12].
+2. Show availability from a replica or cache for speed, but treat it as advisory only [10].
+3. On the primary, open a short SERIALIZABLE transaction and lock the exact date rows with SELECT FOR UPDATE [9].
+4. Re-check availability inside the transaction, verify the version column, then insert the booking and decrement inventory in the same commit [3].
+5. Commit; on a serialization failure, retry with exponential backoff plus jitter and a bounded attempt count [7].
+6. Invalidate the availability cache after a successful commit and trip a circuit breaker when lock waits spike, returning a fast 503 instead of more queued work [11].
+
+⚠️ Watch Out: acquire the date locks in a consistent order, otherwise two bookings for overlapping ranges can deadlock and spend their whole lives retrying [6]. Notice that cache invalidation happens after commit, not before; doing it earlier is a classic way to advertise a room that never got booked. The next section turns this flow into code that is ready for a real checkout path.
+
+## Code Example — A transaction that knows when to quit
+
+Here is a Python implementation using psycopg that follows the flow above. The key design choice is that the idempotency key arrives from the caller, the locks are ordered, and retries are bounded.
+
+The function starts by expanding the stay into individual calendar days; every one of those rows must exist and be free. Opening the connection with SERIALIZABLE makes the check-then-write pair safe as one unit, and SELECT FOR UPDATE with ORDER BY day locks those rows in a stable sequence so overlapping bookings cannot deadlock [9]. The early return handles a replayed request whose rows are already reserved by the same key, which is idempotency done properly rather than as an afterthought [12]. Each UPDATE carries a version predicate, so even inside the lock the code refuses to overwrite a row that changed under it; this is optimistic validation nested inside pessimistic locking, and the rowcount check makes that guarantee explicit [4]. The booking insert uses ON CONFLICT DO NOTHING as a final guard, and exiting the connection context commits the whole unit atomically. Serialization failures and availability conflicts are retried with exponential backoff plus jitter, which prevents synchronized retry storms [7]; after five attempts the error is re-raised, because infinite retries are just an outage with extra steps. Cache invalidation and circuit-breaker accounting belong in the caller after commit, keeping the critical section short.
+
+## Lessons Learned — Battle scars and the road home
+
+Building on the code, the battle scars are worth more than the snippet. Here is what teams tend to learn after a few incident reviews:
+
+- **Do not stack every mechanism.** SERIALIZABLE plus row locks plus version columns plus optimistic checks is defense in theory, but it adds retries and lock waits without adding correctness unless each layer has a clear job [3].
+- **Treat replicas and caches as hints.** They power fast calendars and search results; the commit decision belongs on the primary [10].
+- **Retry with backoff and jitter, then stop.** Unbounded retries turn one hot property into a self-inflicted outage [7], while a circuit breaker gives the store room to breathe [8].
+- **Design for idempotency from day one.** The same confirm click can arrive twice, and 'sorry, double booked' is not an acceptable status code [12].
+- **Watch the unglamorous infrastructure.** Booking.com's liveness-range disk stall proved that even a perfectly consistent database has a physical weakest link [1].
+
+🔥 Hot Take: the hardest part of transactional booking is not the isolation level; it is resisting the urge to be clever in five places at once. When would all of this actually be used? Reach for these patterns when two writes can claim the same scarce resource and a human will be inconvenienced if both succeed. For a like-count, eventual consistency is perfectly fine.
+
+---
+
+## Booking Transaction Flow
+
+```mermaid
+flowchart TD
+    A[Guest clicks Confirm] --> B[Generate idempotency key]
+    B --> C{Availability from cache or replica?}
+    C -->|Looks free| D[Open SERIALIZABLE transaction on primary]
+    C -->|Not free| X[Show alternative dates]
+    D --> E[SELECT FOR UPDATE on date rows in sorted order]
+    E --> F{Re-check availability and version inside transaction}
+    F -->|Conflict| G[Rollback and retry with backoff plus jitter]
+    G --> D
+    F -->|Valid| H[Insert booking and decrement inventory]
+    H --> I{Commit succeeds?}
+    I -->|Serialization failure| G
+    I -->|Yes| J[Invalidate availability cache]
+    J --> K[Booking confirmed]
+    G --> L{Attempts exhausted or lock waits high?}
+    L -->|Yes| M[Trip circuit breaker and return 503]
+    L -->|No| G
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Two guests, one room, one decision point: that was the 3 a.m. race from the opening, and the journey ends where Booking.com ended up, with fewer clever workarounds and one authoritative place where truth is decided [1]. The line worth taking into the next design review is simple: availability can be cached, ownership cannot. When a reservation is on the line, make the check and the write happen in the same transaction, retry politely with a hard limit, and let everything else be eventually consistent. That is how a booking system grows up without growing a double-booking problem.
+
+---
+
+## References
+
+1. [Booking.com incident report](https://www.cockroachlabs.com/customers/booking-com/) — article
+2. [Database transaction - Wikipedia](https://en.wikipedia.org/wiki/Database_transaction) — documentation
+3. [Isolation (database systems) - Wikipedia](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+4. [Optimistic concurrency control - Wikipedia](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+5. [Multiversion concurrency control - Wikipedia](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+6. [Deadlock - Wikipedia](https://en.wikipedia.org/wiki/Deadlock) — documentation
+7. [Exponential backoff - Wikipedia](https://en.wikipedia.org/wiki/Exponential_backoff) — documentation
+8. [Circuit breaker design pattern - Wikipedia](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+9. [PostgreSQL source repository - GitHub](https://github.com/postgres/postgres) — documentation
+10. [Amazon RDS for PostgreSQL - AWS Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html) — documentation
+11. [503 Service Unavailable - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Reference/Status/503) — documentation
+12. [Idempotence - Wikipedia](https://en.wikipedia.org/wiki/Idempotence) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

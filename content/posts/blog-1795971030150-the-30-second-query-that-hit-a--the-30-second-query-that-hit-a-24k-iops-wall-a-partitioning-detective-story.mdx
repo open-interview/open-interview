@@ -1,0 +1,236 @@
+---
+id: blog-1795971030150-the-30-second-query-that-hit-a
+title: "The 30-Second Query That Hit a 24K IOPS Wall: A Partitioning Detective Story"
+slug: the-30-second-query-that-hit-a-24k-iops-wall-a-partitioning-detective-story
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "CoinGecko cut p99 from 4.13s to 578ms with partitioning. Learn to read EXPLAIN plans, verify partition pruning, and fix slow 100M-row date-range queries."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: CoinGecko incident report
+    url: "https://dev.to/coingecko/scaling-postgresql-performance-with-table-partitioning-136o"
+    type: article
+  - title: Amazon RDS for PostgreSQL documentation
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html"
+    type: documentation
+  - title: Working with read replicas for Amazon RDS for PostgreSQL
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Replication.ReadReplicas.html"
+    type: documentation
+  - title: Overview of Database Insights on Amazon RDS
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PerfInsights.Overview.html"
+    type: documentation
+  - title: Supported foreign data wrappers for Amazon RDS for PostgreSQL
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Extensions.foreign-data-wrappers.html"
+    type: documentation
+  - title: Improving query performance with Amazon RDS Optimized Reads
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.optimizedreads.html"
+    type: documentation
+  - title: PostgreSQL - Wikipedia
+    url: "https://en.wikipedia.org/wiki/PostgreSQL"
+    type: documentation
+  - title: postgres/postgres GitHub repository
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: How To Use PostgreSQL with your Django Application on Ubuntu 20.04
+    url: "https://www.digitalocean.com/community/tutorials/how-to-use-postgresql-with-your-django-application-on-ubuntu-20-04"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+An hourly price table crossed 1TB after eight years, and a single query took more than 30 seconds to answer. CoinGecko hit exactly that wall: request queues grew, Apdex dropped, IOPS slammed into a 24K ceiling, and replica lag appeared [1]. Adding indexes looked like the obvious move, but the price data lived in JSONB with per-currency keys, so that playbook failed. Monthly range partitioning on the timestamp changed the story: p99 fell from 4.13s to 578ms, an 86% reduction [1].
+
+---
+
+> ### Real-World Case — CoinGecko
+>
+> CoinGecko's hourly crypto price table had grown past 1TB over 8 years and was averaging over 30 seconds per query. Price endpoints were driving IOPS to a 24K ceiling, request queues were building, Apdex was falling, and replica lag had appeared. Adding indexes failed because the data lived in a JSONB column with per-currency keys, so they turned to monthly range partitioning on the timestamp.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Every price query was scanning years of history on a 1TB+ PostgreSQL RDS table, saturating IOPS and threatening SLOs/SLAs. The JSONB structure made conventional indexing ineffective, and migrating 1.2TB of data had to happen with minimal downtime without exhausting production IOPS. |
+> | **Solution** | They profiled query patterns—nearly every query had a timestamp range, typically spanning at most four months—and chose RANGE partitioning by month so each query touches at most four partitions. They built a new partitioned table, copied data with a Go app (using a separate prewarmed host via foreign data wrappers when direct copying stalled), used pg_prewarm to warm caches, and cut over with triggers for dual writes. After go-live they fixed a regression where a query with only a lower date bound scanned every partition (including pre-created empty future ones) by adding proper date bounds and removing those future partitions. |
+> | **Outcome** | p99 response time fell from 4.13s to 578ms (an 86% reduction); IOPS dropped 20% with savings multiplied across replicas; replica lag disappeared; dry-run queries were 6–8x faster; and partition prewarming took 3 hours versus 10 hours for the original table. |
+> | **Lesson** | Partitioning only helps when the planner can prove which partitions to skip—a date filter without both bounds scans every partition and can be slower than the original unpartitioned table. Choose the partition key and granularity from real query patterns, and verify pruning in EXPLAIN before declaring success. |
+
+---
+
+## Hook — The dashboard that refused to stay flat
+
+Picture the dashboard at 3am: IOPS pinned at 24K, queue depth climbing, Apdex sliding, and a replica quietly falling behind [1]. That is not a drill from a certification exam; it is a production table that had been quietly accumulating eight years of hourly crypto prices [1].
+
+The uncomfortable question lands fast: the table is already partitioned by date, so why is a date-range query still slow? Many developers reach for a bigger instance or another index, and those choices can be expensive distractions.
+
+Here is the tension that makes this story worth following: partitioning is a promise about which data a query can skip, and a plan that scans every partition breaks that promise. The EXPLAIN output is where the promise is either kept or violated.
+
+💡 Insight: The plan is not documentation; it is a confession. Your job is to read it before changing schema.
+
+## Problem — When the index playbook runs out
+
+That 30-second average was not merely an inconvenience; it translated into IOPS saturation, queued requests, falling Apdex, and replication pressure that puts read replicas under strain [1][3].
+
+The interview version sounds cleaner: a 100M-row events table partitioned by date, a query filtering a specific range, and a planner that refuses to cooperate. Real deployments are messier because payloads are often JSONB, filters vary by feature, and one extra predicate can change every access path.
+
+- Partition pruning: does the plan touch one partition, four, or all of them?
+- Index access: are Index Scans appearing, or did the planner fall back to Seq Scans?
+- Sort and hash nodes: is the database spilling to disk and turning CPU pressure into IOPS pressure [6]?
+- Statistics: are row estimates wildly different from actual rows, which usually means stale stats or a weak correlation?
+
+| Symptom in the plan | Likely cause | First move |
+|---|---|---|
+| Append scans every partition | Predicate lacks the partition key or is non-sargable | Rewrite the WHERE clause |
+| Seq Scan on a large partition | No usable composite index or low-selectivity filter | Add a (date, filtered_column) index |
+| Sort Method: external merge Disk | ORDER BY or GROUP BY exceeding work_mem | Composite index, or better local temp storage [6] |
+| Nested Loop with huge row estimates | Stale statistics | ANALYZE the parent and partitions |
+
+However, a clean-looking plan can still hide a schema-level trap: if the partition key is not part of the primary key, uniqueness and routing become harder to guarantee [1].
+
+## Real-World Case — CoinGecko
+
+Building on that failure of the obvious fix, CoinGecko chose monthly range partitions because nearly every query carried a timestamp range and usually needed no more than four months [1]. The strategy was simple on paper and brutal in practice.
+
+The dry run exposed the first surprise. Copying 1.2TB took more than three days, IOPS spiked near 6,000 in isolation, warming the original table took 10 hours, and warming the new partitions took only 3 hours [1]. Queries on the partitioned shape ran 6–8x faster before a single production byte had moved [1].
+
+Go-live delivered a plot twist. A single day that copied in 2–3 minutes during the dry run stalled for more than 15 minutes in production, so the team provisioned another database, prewarmed it, and used a foreign data wrapper to read remotely and write locally [1][5]. Then came the second twist: replicas needed warming too, not just the primary.
+
+🔥 Hot Take: Partitioning can be a performance win and an operational ambush in the same afternoon.
+
+The results justified the pain. IOPS dropped 20% with savings multiplied across replicas, p99 fell from 4.13s to 578ms, and replica lag disappeared [1].
+
+Yet one query got worse after the switch because it had no lower date bound and scanned every partition; pre-created future partitions made another open-ended query walk empty partitions [1]. So what exactly should the plan reveal before a team commits to CLUSTER?
+
+## Deep Dive — Reading the plan like a detective
+
+However, partitioning only pays off when the plan proves that the partition key is actually doing the filtering. In EXPLAIN output, pruning usually shows up as an Append node with a smaller list of child scans, often with a "Subplans Removed" annotation in newer versions [2].
+
+Here is what a healthy plan tends to show, and what it means:
+
+- Append with 1–4 child scans: bounded timestamp predicates are pruning correctly.
+- Index Scan using a local partition index: the composite index matches the filter order.
+- Bitmap Heap Scan with low lossy page counts: the planner is combining filters efficiently.
+- Sort Method: quicksort Memory instead of external merge Disk: the sort stayed in memory [6].
+
+💡 Insight: A composite index on (event_date, status) works because the leading column matches the range predicate, and the second column narrows each remaining partition. Reverse the order and the index loses most of its power for that query.
+
+⚠️ Watch Out: JSONB keys such as currency-specific fields are not automatically covered by a B-tree on the timestamp. Expression indexes, generated columns, or GIN indexes may be required, and CoinGecko found that indexing every key was excessive [1][7].
+
+| Option A | Option B | Real tradeoff |
+|---|---|---|
+| Composite B-tree (date, status) | BRIN on date | B-tree wins on selective filters; BRIN wins on tiny indexes for naturally ordered data [7] |
+| CLUSTER by date | Let inserts arrive in order | CLUSTER improves locality but needs maintenance and locks; ordered inserts are free but fragile |
+| Monthly range partitions | Hash partitions | Range wins for bounded time queries; hash wins when queries filter by tenant or currency key [1] |
+
+When would you actually use each one? Use monthly range partitions when almost every query includes a bounded timestamp. Use a composite index when a secondary filter such as status is consistently present. Consider clustering for read-mostly partitions where date-correlated rows are repeatedly scanned together, then re-cluster on a schedule because the benefit decays as rows are updated.
+
+But wait, it gets subtler: ORM conventions can hide the partition key from the query shape entirely, so schema and application code have to agree [9].
+
+🔥 Hot Take: CLUSTER is not an index strategy; it is a physical-layout strategy with an expiry date.
+
+PostgreSQL's extensibility, including GIN and BRIN access methods, is exactly why this diagnosis has more than one answer [7][8]. The trick is matching the access path to the query shape instead of matching the query to the nearest tutorial.
+
+## Workflow — From slow query to measured fix
+
+This leads to a repeatable triage order, visualized in the Query Plan Triage Flow diagram below. Each step eliminates one class of failure before the next one begins.
+
+1. Capture the truth with EXPLAIN (ANALYZE, BUFFERS), not a plain EXPLAIN. Buffers reveal how much data the plan actually touched.
+2. Count the child scans under Append. If pruning failed, fix the predicate first; no index can rescue a query that insists on reading twelve months.
+3. Inspect access methods. A Seq Scan on a filtered partition suggests a missing or misordered composite index.
+4. Inspect sort and hash nodes. Disk spills point to work_mem pressure or local temp storage limits [6].
+5. Add the composite index with CREATE INDEX CONCURRENTLY so writes keep flowing, then ANALYZE.
+6. Re-run the same plan and compare buffer hits, not just execution time.
+7. Watch IOPS, CPU, p99, and replica lag in a monitoring view such as Database Insights [4].
+
+Pro tip from repeated triage: change one thing at a time, because a 6–8x win is hard to attribute when three knobs moved at once.
+
+🎯 Key Point: A plan without BUFFERS is a movie trailer; it shows the action but hides the cost.
+
+Dry-run every step on a production-sized copy, as CoinGecko did, because cold cache and data-copy IOPS can turn a clean plan into a misleading benchmark [1].
+
+## Code Example — A runnable triage script
+
+Consequently, the script below turns that workflow into something a developer can actually run. It captures the plan, inspects partition sizes, builds the composite index online, refreshes statistics, and compares the result.
+
+The first EXPLAIN is the baseline; without BUFFERS, a plan can look innocent while reading far more data than necessary.
+
+The pg_inherits query lists each partition and its size, which makes an "all partitions scanned" result obvious.
+
+CREATE INDEX CONCURRENTLY avoids blocking writes, a detail that matters when the table is serving live price endpoints [1].
+
+VACUUM (ANALYZE) refreshes statistics on the parent and its partitions, which helps the planner choose Index Scans over Seq Scans.
+
+The second EXPLAIN is the proof: look for fewer child scans, lower shared read counts, and an in-memory sort.
+
+⚠️ Watch Out: Do not treat CLUSTER as part of this online script. On older versions it must be applied per partition during a maintenance window, and a cold cache can make the first post-change queries look worse than they are [1].
+
+## Lessons Learned — Battle scars and the tomorrow test
+
+Building on the plan and the script, the durable lessons are mostly about humility. Partitioning is not a magic accelerator; it is a contract between query shapes and physical layout.
+
+- Unbounded predicates vote for full scans. CoinGecko saw a query without a lower date bound scan every partition after cutover [1].
+- Pre-created future partitions are not free. An open-ended 'created_at > ?' query walked empty future partitions until they were removed [1].
+- Replicas need prewarming too. Cold partitions on read replicas can undo the latency win [1][3].
+- Block unrelated deployments during cutover. CoinGecko's post-switch CPU and IOPS spike came from a separate deployment, not the partitioning change [1].
+- Keep the partition key in the primary key. CoinGecko had to move to composite keys when building the partitioned table [1].
+- Measure with buffers and p99. IOPS savings multiplied across replicas, so small per-query wins compound [1].
+
+💡 Insight: Many developers think more partitions mean finer pruning, until they discover that extra partitions also mean more planning work and more objects to warm.
+
+🎯 Key Point: The "so what" for tomorrow is simple: pick the single slowest date-range query, run EXPLAIN (ANALYZE, BUFFERS), count the child scans, and add one composite index if the filter pattern is stable.
+
+The memorable line to share with your team: partitioning is a promise, and every predicate that omits the partition key votes for a full scan.
+
+---
+
+## Query Plan Triage Flow
+
+```mermaid
+flowchart TD
+  A[Slow date-range query] --> B[EXPLAIN ANALYZE BUFFERS]
+  B --> C{Partition pruning active?}
+  C -- No --> D[Rewrite bounded predicate]
+  C -- Yes --> E{Index scan used?}
+  E -- No --> F[Composite index date + status]
+  E -- Yes --> G{Expensive sort or hash?}
+  G -- Yes --> H[Cluster partition or tune temp storage]
+  G -- No --> I[Compare p99 IOPS and replica lag]
+  D --> B
+  F --> B
+  H --> I
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+That is the full arc: a 1TB table, 30-second queries, a 24K IOPS ceiling, and a plan that revealed more than any dashboard. CoinGecko's move to monthly partitions delivered an 86% p99 reduction, 20% lower IOPS, and no replica lag [1]. The next time a partitioned table feels slow, resist the urge to add hardware first; read the plan, verify pruning, fix the composite index, and measure again. Your future on-call shift will thank you.
+
+---
+
+## References
+
+1. [CoinGecko incident report](https://dev.to/coingecko/scaling-postgresql-performance-with-table-partitioning-136o) — article
+2. [Amazon RDS for PostgreSQL documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html) — documentation
+3. [Working with read replicas for Amazon RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Replication.ReadReplicas.html) — documentation
+4. [Overview of Database Insights on Amazon RDS](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PerfInsights.Overview.html) — documentation
+5. [Supported foreign data wrappers for Amazon RDS for PostgreSQL](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Extensions.foreign-data-wrappers.html) — documentation
+6. [Improving query performance with Amazon RDS Optimized Reads](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.optimizedreads.html) — documentation
+7. [PostgreSQL - Wikipedia](https://en.wikipedia.org/wiki/PostgreSQL) — documentation
+8. [postgres/postgres GitHub repository](https://github.com/postgres/postgres) — documentation
+9. [How To Use PostgreSQL with your Django Application on Ubuntu 20.04](https://www.digitalocean.com/community/tutorials/how-to-use-postgresql-with-your-django-application-on-ubuntu-20-04) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

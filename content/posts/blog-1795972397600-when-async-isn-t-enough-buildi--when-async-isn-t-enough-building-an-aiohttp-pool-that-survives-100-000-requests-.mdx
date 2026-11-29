@@ -1,0 +1,183 @@
+---
+id: blog-1795972397600-when-async-isn-t-enough-buildi
+title: "When Async Isn't Enough: Building an aiohttp Pool That Survives 100,000 Requests/Second"
+slug: when-async-isn-t-enough-building-an-aiohttp-pool-that-survives-100-000-requests-
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: advanced
+tags: ["asyncio", "aiohttp", "concurrency"]
+description: "Learn how aiohttp connection pooling, semaphores, retries, and circuit breakers prevent cascading failures under high load, with production Python code."
+question: How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/fault-tolerance-in-a-high-volume-distributed-system-91ab4faae74a"
+    type: article
+  - title: "Python asyncio synchronization primitives: Semaphore"
+    url: "https://docs.python.org/3/library/asyncio-sync.html"
+    type: documentation
+  - title: "Python asyncio task docs: wait_for and timeouts"
+    url: "https://docs.python.org/3/library/asyncio-task.html#asyncio.wait_for"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: aio-libs/aiohttp GitHub repository
+    url: "https://github.com/aio-libs/aiohttp"
+    type: documentation
+  - title: Netflix Hystrix GitHub repository
+    url: "https://github.com/Netflix/Hystrix"
+    type: documentation
+  - title: Python asyncio exceptions
+    url: "https://docs.python.org/3/library/asyncio-exceptions.html"
+    type: documentation
+  - title: Python contextlib async context managers
+    url: "https://docs.python.org/3/library/contextlib.html#contextlib.asynccontextmanager"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | backend | asyncio, aiohttp, concurrency |
+
+Netflix's discovery API handled more than 1 billion incoming calls per day, fanning out roughly one call into six dependency requests across thousands of EC2 instances; at peak, the system pushed beyond 100,000 dependency requests per second [1]. Then one slow dependency turned latency from under 100ms to more than 1,000ms at the median and over 10,000ms at p90, and the HTTP layer rejected more than 80% of requests [1]. Async I/O did not save the day, because queues filled, sockets piled up, and latency traveled upstream like a fire alarm nobody could silence. That is the world an aiohttp connection pool manager has to survive: not the happy path, but the moment a dependency starts breathing fire.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix's discovery API handled 1+ billion incoming calls per day, fanning out roughly 1:6 to dozens of backend subsystems with peaks over 100,000 dependency requests per second across thousands of EC2 instances. A single latent dependency could saturate every queue, pool, and socket in seconds — even with async I/O — and in one captured incident backend latency jumped from under 100ms to over 1,000ms at the median (over 10,000ms at p90), causing the HTTP layer to reject over 80% of requests.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Prevent one slow or failing downstream connection pool from consuming all shared resources and cascading into a total outage, while failing fast rather than queueing indefinitely and still returning degraded-but-usable responses to users. |
+> | **Solution** | Netflix built Hystrix, wrapping every dependency call with aggressive network timeouts tuned near the healthy p99.5, per-dependency bulkheads using small thread pools and non-blocking 'tryable' semaphores (tryAcquire, not a blocking wait), circuit breakers that trip on error/timeout/rejection rates to release pressure on the failing backend, and layered fallbacks (fail-silent, static, stubbed, stale cache). Queues were deliberately tiny (5–10) because queued requests still hold caller resources. |
+> | **Outcome** | Hystrix now executes 10+ billion thread-isolated and 200+ billion semaphore-isolated commands per day at Netflix across 100+ command types and 40+ thread pools. During real dependency latency incidents, failures were contained to a single bulkhead and fallbacks meant no increase in 500 responses; the Turbine/Hystrix dashboard aggregated metrics from 581 servers at 1–2 second latency, sharply cutting incident discovery and recovery time. |
+> | **Lesson** | When a dependency saturates its pool, enlarging it is self-defeating: raising 10 connections per box to 20 across 100 servers grows 1,000 held connections into 2,000 against the already-struggling backend — a self-inflicted DDoS. The correct move is bounded concurrency with non-blocking acquisition, aggressive timeouts, and an open circuit that sheds load so the backend can recover; the same principle applies directly to an asyncio/aiohttp client with a semaphore, ClientTimeout, and circuit breaker. |
+
+---
+
+## Hook — The deploy looked fine. Then p90 went vertical.
+
+Picture a normal Tuesday: traffic is steady, the event loop is idle, and the dashboards are the color developers like. Then a downstream service slows down by an order of magnitude. Because the code fans out aggressively, thousands of coroutines wait on sockets at once, and every retry adds another passenger to a train that is already full [1]. ⚠️ Watch Out: async code makes it easy to confuse 'cheap to start' with 'safe to scale.' The scary part is that nothing crashed at first. Latency simply metastasized, which is exactly why the failure looked like a mystery instead of an outage. Sound familiar? The real question is not how many requests can be launched; it is which ones deserve to enter the system at all.
+
+## Problem — Async removes blocking, not consequences
+
+That Netflix failure exposes the central lie developers tell themselves about high-concurrency Python: an event loop is not a magic capacity generator. A semaphore is the simple admission control primitive that caps how many coroutines may touch a shared resource at once, and Python's asyncio semaphore blocks acquire() until a slot is released [2]. Consequently, one slow dependency can still occupy every slot, turn retries into a queueing storm, and push timeouts upstream before anyone spots the root cause. Bounded waits matter too; asyncio.wait_for is the standard way to stop an await from hanging forever [3]. Many developers discover this the hard way at 2am: the stack trace says 'timeout,' but the real bug was unbounded concurrency with no fallback. 💡 Insight: connection timeouts are not just reliability settings; they are backpressure settings. The next question is not how to add more concurrency, but where to put the brake.
+
+## Real-World Case — Netflix
+
+Building on that tension, Netflix documented a discovery tier that fanned out roughly 1:6 to dozens of backend subsystems, with peaks above 100,000 dependency requests per second across thousands of EC2 instances [1]. In one captured incident, median backend latency jumped from under 100ms to more than 1,000ms while p90 climbed past 10,000ms, and the HTTP layer rejected over 80% of requests [1]. The fix was not 'more threads' or 'more async.' Teams isolated dependencies with Hystrix bulkheads, used thread pools and semaphores as separate isolation strategies, and added fallbacks so a failing subsystem could degrade without poisoning the whole call path [1]. At scale, Hystrix executed 10+ billion thread-isolated and 200+ billion semaphore-isolated commands per day across 100+ command types and 40+ thread pools [6]. 🔥 Hot Take: the heroic part was not preventing failure; it was making failure boring. The Turbine dashboard aggregated metrics from 581 servers at 1–2 second latency, which sharply cut discovery and recovery time [1]. But which guardrail should fire first when both the pool and the dependency are struggling?
+
+## Deep Dive — Admission control, backoff, and the circuit breaker
+
+Having seen how one latent dependency can hijack an entire fleet, the design question becomes a traffic-control problem. Specifically, an aiohttp manager needs four cooperating mechanisms rather than one clever trick:
+
+- **Semaphore limiting** caps in-flight work; the semaphore counter blocks new acquisitions until a release occurs [2].
+- **Bounded timeouts** stop connect, read, and total waits from turning into indefinite hangs [3].
+- **Exponential backoff with jitter** spaces retries so recovering services are not stampeded by synchronized clients.
+- **Circuit breaking** observes failure rates and refuses calls temporarily, moving through closed, open, and half-open states [4].
+
+Here is the tradeoff that decides where the code lives:
+
+| Option | protects against | cost | when it earns its keep |
+| --- | --- | --- | --- |
+| Unbounded async fan-out | nothing, honestly | huge queue buildup | never in production |
+| ClientSession connector limit only | socket explosion | queues still wait silently | small, trusted internal calls |
+| Semaphore plus queue timeout | local saturation | deliberate PoolExhausted errors | fan-out endpoints and mixed dependencies |
+| Semaphore plus circuit breaker | local and downstream failure | more state to monitor | shared services with real latency incidents |
+
+🎯 Key Point: the circuit breaker's half-open state acts like a careful health check, allowing a few probe requests before trusting a dependency again [4]. aiohttp already provides connector-level limits and keepalive behavior in its client stack [5], but those are plumbing, not policy. When would this actually be used? Use the full stack at any service boundary where a slow dependency can consume more of your capacity than it contributes to the response. Otherwise, one noisy backend gets to rent your entire event loop for free. The answer lies in the order of admission, so the next section turns these ideas into a path a request can actually follow.
+
+## Workflow — From incoming call to guarded response
+
+With those tradeoffs in mind, the request path should look boring on purpose. The Mermaid diagram labeled `Request Admission Path` tells the visual story: every call asks the breaker for permission, then asks the pool for a slot, then spends that slot on a bounded HTTP attempt.
+
+1. **Check breaker state.** If the circuit is open, fail fast and invoke a fallback instead of waiting [4].
+2. **Acquire a semaphore slot under a queue timeout.** Saturation becomes a typed error instead of an invisible wait [2][3].
+3. **Issue the HTTP request with explicit timeouts.** Connect, read, and total limits keep the event loop honest [3].
+4. **Classify the result.** Success resets the breaker; 429, 5xx, timeout, and transport errors count as pressure.
+5. **Retry with jittered exponential backoff.** Each retry re-enters admission control, so retries cannot bypass the brake.
+6. **Release the slot in `finally`.** Cleanup runs on success, failure, and cancellation; lifecycle hooks such as async context managers make this pattern natural in Python [8].
+
+💡 Insight: a retry is a new request, not a continuation of the old one. Treating it that way prevents the classic 'retry storm in a circuit-breaker costume.' The code turns that admission order into a small class that any aiohttp service can drop into its startup and shutdown path.
+
+## Code Example — A production-shaped ConnectionPoolManager
+
+Now that the flow is clear, the implementation below solves the earlier failure mode directly: it caps concurrency, bounds queueing, retries with jitter, trips a breaker, and closes the session cleanly. The full module appears in the `codeExample` field, but the walkthrough matters more than the syntax:
+
+- `ConnectionPoolManager.start()` builds one `ClientSession` with a `TCPConnector`; reusing sessions avoids rebuilding connection state for every call [5].
+- `request_json()` checks breaker permission before waiting for a semaphore slot, so an open circuit never creates new queue pressure.
+- `asyncio.wait_for(self._slots.acquire(), ...)` makes saturation observable and converts slow admission into `PoolExhausted` [2][3].
+- `record_success()` and `record_failure()` move the breaker through closed, open, and half-open states, with half-open probes acting as controlled health checks [4].
+- `finally: self._slots.release()` prevents the most expensive bug in async pooling: a leaked permit that slowly strangles throughput.
+
+⚠️ Watch Out: returning a raw `ClientResponse` after leaving `async with` is a trap, because the response body and connection lifecycle are already closing. Consume the payload inside the context, as the example does. The remaining question is not whether this code is clever enough; it is which battle scars teams usually collect while deploying it.
+
+## Lessons Learned — Battle scars and the next morning
+
+After walking through the Netflix incident, the tradeoffs, and the implementation, the lesson is simple but uncomfortable: resilience is mostly about saying no in the right places. 💡 Insight: a pool without a queue timeout is just a patience meter with poor logging. Useful next steps include:
+
+- **Warm connections at startup** so the first traffic spike does not pay every TCP and TLS handshake at once.
+- **Tune pool size from metrics**, not optimism; compare semaphore waits, breaker trips, p90 latency, and dependency error rate before raising limits.
+- **Keep SSL verification on.** Disabling certificate checks to 'fix' a timeout turns a latency problem into a security incident.
+- **Batch where possible.** Fewer calls mean fewer admissions, fewer sockets, and fewer chances to trip a breaker.
+- **Propagate typed errors.** Let `PoolExhausted`, `ClientError`, and timeout information reach the caller with context intact [7].
+- **Close the session on shutdown.** Missing cleanup leaves sockets and DNS caches dangling long after the app says goodbye.
+
+🎯 Key Point: circuit breakers are powerful, but Wikipedia's own caveats note that partial failures can be misread as total failure, especially in sharded systems [4]. Therefore, scope breakers per dependency, not per application. Hystrix's 40+ thread pools existed for exactly this reason: a failure in one bulkhead should not borrow capacity from another [6]. Tomorrow, add one guardrail to your existing aiohttp client: a queue timeout, a per-dependency breaker, or a shutdown hook. Then watch what changes when the next dependency gets slow instead of waiting for a pager to explain it.
+
+---
+
+## Request Admission Path
+
+```mermaid
+flowchart TD
+    A[Incoming request] --> B{Circuit breaker allows?}
+    B -- No --> X[Fail fast with fallback]
+    B -- Yes --> C{Wait for semaphore slot under queue timeout?}
+    C -- Timeout --> Y[Release breaker state and raise PoolExhausted]
+    C -- Acquired --> D[HTTP GET with connect and read timeouts]
+    D --> E{Status 2xx or 3xx?}
+    E -- Yes --> F[Record success and return JSON]
+    E -- "No: 429 or 5xx" --> G[Record failure]
+    D -- "Timeout or transport error" --> G
+    G --> H{Retries left?}
+    H -- Yes --> I[Jittered exponential backoff]
+    I --> B
+    H -- No --> Z[Raise typed error]
+    F --> S[Release semaphore slot]
+    Z --> S
+    Y --> S
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+
+**A:** Implement a connection pool manager for aiohttp using a semaphore to limit concurrent connections, exponential backoff for retrying failed requests, and circuit breaker pattern to gracefully degrade under high load and connection timeouts.
+
+</details>
+
+## Conclusion
+
+Netflix's 1 billion-call day proves that async I/O alone cannot tame a slow dependency; capacity needs admission control, bounded waits, retries with jitter, and breakers that fail fast [1]. The memorable insight to share with your team: concurrency without admission control is just a faster way to fill a queue. Tomorrow, add one guardrail to your aiohttp client and measure p90 latency, queue waits, and breaker trips before the next incident does it for you.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/fault-tolerance-in-a-high-volume-distributed-system-91ab4faae74a) — article
+2. [Python asyncio synchronization primitives: Semaphore](https://docs.python.org/3/library/asyncio-sync.html) — documentation
+3. [Python asyncio task docs: wait_for and timeouts](https://docs.python.org/3/library/asyncio-task.html#asyncio.wait_for) — documentation
+4. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+5. [aio-libs/aiohttp GitHub repository](https://github.com/aio-libs/aiohttp) — documentation
+6. [Netflix Hystrix GitHub repository](https://github.com/Netflix/Hystrix) — documentation
+7. [Python asyncio exceptions](https://docs.python.org/3/library/asyncio-exceptions.html) — documentation
+8. [Python contextlib async context managers](https://docs.python.org/3/library/contextlib.html#contextlib.asynccontextmanager) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

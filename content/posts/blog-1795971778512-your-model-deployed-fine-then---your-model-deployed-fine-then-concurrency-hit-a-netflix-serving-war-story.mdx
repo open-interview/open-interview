@@ -1,0 +1,238 @@
+---
+id: blog-1795971778512-your-model-deployed-fine-then-
+title: "Your Model Deployed Fine. Then Concurrency Hit: A Netflix Serving War Story"
+slug: your-model-deployed-fine-then-concurrency-hit-a-netflix-serving-war-story
+date: "2026-11-29"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Model serving vs deployment: what Netflix learned when LLMs broke under real concurrency. Real trade-offs, scaling patterns, and battle scars for ML teams."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/in-house-llm-serving-at-netflix-a5a8e799ea2c"
+    type: article
+  - title: Kubernetes Documentation — Concepts
+    url: "https://kubernetes.io/docs/concepts/overview/"
+    type: documentation
+  - title: TensorFlow Serving GitHub Repository
+    url: "https://github.com/tensorflow/serving"
+    type: documentation
+  - title: TorchServe GitHub Repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML GitHub Repository
+    url: "https://github.com/bentoml/BentoML"
+    type: documentation
+  - title: MLflow GitHub Repository
+    url: "https://github.com/mlflow/mlflow"
+    type: documentation
+  - title: Amazon SageMaker Developer Guide
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html"
+    type: documentation
+  - title: gRPC — Wikipedia
+    url: "https://en.wikipedia.org/wiki/GRPC"
+    type: documentation
+  - title: vLLM GitHub Repository
+    url: "https://github.com/vllm-project/vllm"
+    type: documentation
+  - title: Triton Inference Server GitHub Repository
+    url: "https://github.com/triton-inference-server/server"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+Picture this: Netflix's personalization stack already ran XGBoost, TensorFlow, and PyTorch models through one unified JVM-based system — then LLMs arrived and refused to play by the old rules [1]. The team avoided hosted APIs and a separate ML silo, yet under real production concurrency the first implementation broke in ways single-request benchmarks never revealed [1]. That moment exposes a distinction many teams blur: deploying a model and serving it are not the same job. One gets the artifact into production; the other keeps it fast, observable, and reversible when traffic turns ugly.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix's member-facing personalization stack (recommendations, Continue Watching, commerce) already served XGBoost, TensorFlow, and PyTorch models through a unified JVM-based system. When they added LLMs, they deliberately avoided both hosted APIs and a separate ML silo — but under real production concurrency, the first implementation broke in ways single-request benchmarks never revealed.
+>
+> | | |
+> |---|---|
+> | **Challenge** | They needed to keep one API surface and one set of production rails while separating the deployment control plane (versioning, health checks, autoscaling, multi-region rollout, rollback) from the serving data plane (routing, A/B assignment, feature fetching, batching, GPU scheduling, constrained decoding), without blowing latency or cold-start budgets. |
+> | **Solution** | Small CPU models run in-process in the JVM serving layer; larger models are delegated over gRPC to the Model Scoring Service (MSS), where NVIDIA Triton handles model loading, batching, and GPU scheduling with vLLM as the paved-path engine. A Java control plane owns deployment, versioning, zero-downtime red-black rollouts with atomic rollback, and autoscaling. Models are staged on Amazon FSx at announcement time to avoid slow S3/Hugging Face downloads at boot, and a lightweight proxy merges vLLM's Prometheus multiprocess metrics with Triton's endpoint into one /metrics surface. Constrained decoding was rewritten from per-request Python logits processors (V0, GIL-bound) into batch-level C++ state machines after the Q4 2025 migration to vLLM V1. |
+> | **Outcome** | After the V1 migration, constrained-decoding latency stayed flat as batch size grew instead of climbing linearly with concurrency; cold starts stopped being blocked by object-storage downloads; the unified metrics endpoint exposed all 40+ vLLM metrics where Triton's built-in bridge surfaced only 9 (missing token throughput, KV cache utilization, and prefix cache hit rate); every model — from XGBoost to LLM — is now callable through the same gRPC contract with zero-downtime, atomically rollbackable multi-region deploys. |
+> | **Lesson** | Deployment is the control plane; serving is the data plane. An efficiently batched GPU forward pass is worthless if a Python GIL, a cold-start download, or a missing metric in the serving path becomes the real bottleneck — and those failures only appear under production concurrency, not in single-request benchmarks. |
+
+---
+
+## Hook — The Deploy That Looked Fine, Until It Wasn't
+
+A model ships on a Friday afternoon, the dashboard is green, and everyone heads home satisfied. By Monday, latency graphs look like a staircase and the on-call engineer is staring at a 500 error at 2am. Sound familiar? Many developers discover the hard way that 'the model is deployed' and 'the model is serving' are two very different claims. Deployment answers 'is it out there?' Serving answers 'is it fast, consistent, and observable under load?' That gap is where an ordinary Tuesday becomes a memorable one.
+
+## Problem — Two Words, One Very Confusing Boundary
+
+Here is the thing though: the confusion is not laziness, it is vocabulary. Deployment covers CI/CD pipelines, infrastructure provisioning, container builds, rollout strategy, and rollback plans — the whole journey from commit to running artifact [2]. Serving lives downstream of that boundary: runtime inference APIs, request routing, model loading, batching, and response optimization [3]. Teams often lump both into a single 'MLOps' ticket, then wonder why the Kubernetes pod is healthy while p99 latency quietly doubles. The stakes are concrete: real-time personalization wants sub-100ms responses, while batch scoring tolerates roughly a second [1]. Miss that distinction and the team will tune the wrong layer — upgrading GPUs when the real culprit is a cold start downloading weights from object storage. 💡 Insight: a healthy pod is evidence of deployment, not evidence of serving.
+
+## Real-World Case — Netflix
+
+Building on that boundary, Netflix's story shows exactly where it breaks. Its member-facing personalization stack — recommendations, Continue Watching, commerce — already served XGBoost, TensorFlow, and PyTorch models through a single JVM-based system [1]. When LLMs arrived, the team deliberately avoided both hosted APIs and a separate ML silo, but under real concurrency the first implementation failed in ways single-request benchmarks never revealed [1]. Constrained-decoding latency climbed linearly with concurrency, cold starts stalled on object-storage downloads, and the Triton metrics bridge surfaced only 9 of vLLM's 40+ metrics — missing token throughput, KV cache utilization, and prefix cache hit rate [1][10]. But wait, it gets better: the fix was not a bigger model or a bigger GPU bill, but a custom in-process runtime integrated into the existing serving path [1]. After the V1 migration, constrained-decoding latency stayed flat as batch size grew, cold starts stopped blocking on downloads, and every model became callable through the same gRPC contract with zero-downtime, atomically rollbackable multi-region deploys [1].
+
+## Deep Dive — Deployment vs Serving, Side by Side
+
+Consequently, the boundary stops being academic once the comparison is on the screen. Deployment is the supply chain: Kubernetes and Docker for packaging, Terraform for infrastructure, MLflow or SageMaker for lifecycle tracking, and GitHub Actions or Jenkins for CI/CD [2][6][7]. Serving is the storefront: FastAPI or gRPC front doors, TorchServe and TensorFlow Serving for framework-aware inference, BentoML for portable packaging, and Envoy or NGINX for routing [3][4][5][8].
+
+| Dimension | Deployment | Serving |
+|---|---|---|
+| Primary goal | Ship and roll back safely | Answer fast, stay observable |
+| Typical tools | Kubernetes, Terraform, MLflow [2][6] | TorchServe, TF Serving, gRPC [3][4][8] |
+| Scaling knob | Pod replicas, region spread | Batch size, KV cache, quantization [9] |
+| Failure mode | Bad rollout, broken image | Cold start, p99 spike, cache thrash |
+| Success metric | Deploy frequency, rollback time | Latency, throughput, cache hit rate |
+
+So when would each one actually matter?
+
+- Use dedicated model servers such as TorchServe, TensorFlow Serving, or vLLM when the latency budget is under 100ms and models need version-aware batching [3][4][9].
+- Use managed deployment such as SageMaker when the team wants infrastructure handled and accepts less control over warm pools [7].
+- Use a unified internal contract, exactly as Netflix did, when XGBoost and LLMs must share one routing and metrics layer [1].
+
+The hard part is the triangle: latency, throughput, and cost. Batching raises throughput but adds queueing delay; horizontal scaling spreads load but multiplies cold starts; vertical scaling helps GPU memory but caps utilization [2]. 🔥 Hot Take: most 'the model is slow' incidents are actually routing and loading incidents wearing a GPU costume. This pattern works well because it forces the team to name the layer before naming the fix.
+
+## Workflow — From Commit To Routed Response
+
+Building on the trade-offs above, a workflow that survives production treats deployment and serving as two connected pipelines, not one. Here is how the journey unfolds:
+
+1. **Commit and build** — CI packages code, weights, and dependencies into an immutable container image [2].
+2. **Register and promote** — MLflow tracks versions; only approved artifacts reach the registry [6].
+3. **Deploy atomically** — Kubernetes rolls new pods with zero downtime and keeps the prior ReplicaSet ready for instant rollback [2].
+4. **Warm and load** — the runtime pre-fetches weights into memory, killing cold-start stalls before traffic arrives [1].
+5. **Route and serve** — Envoy or gRPC splits traffic for A/B tests while the model server batches and returns predictions [8][3].
+6. **Observe and adjust** — Prometheus scrapes the unified metrics endpoint, and autoscaling reacts to token throughput and KV cache pressure [1][9].
+
+⚠️ Watch Out: skipping step 4 is the classic mistake. A pod can pass health checks while still downloading gigabytes of weights, and the first real request pays the entire bill.
+
+The diagram below traces that whole trip, with the rollback path branching off the deploy step rather than being bolted on afterward.
+
+## Code Example — A Unified Serving Contract
+
+To make that workflow concrete, here is a compact version of the unified serving contract (the full runnable version appears in the code block below):
+
+```python
+import time
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+
+app = FastAPI(title='Unified Inference API')
+
+class InferenceRequest(BaseModel):
+    model_version: str = 'latest'  # pin a version for A/B tests
+    inputs: list[float]
+
+MODEL_REGISTRY = {  # atomic swaps, no pod restart
+    'xgboost-v1': lambda x: [round(sum(x), 4)],
+    'llm-v2': lambda x: [round(max(x), 4)],
+}
+
+REQUEST_COUNT = 0
+MAX_LATENCY_MS = 0.0
+
+@app.get('/health')
+async def health():
+    return {'status': 'ready', 'versions': list(MODEL_REGISTRY)}
+
+@app.get('/metrics')
+async def metrics():
+    return {'request_count': REQUEST_COUNT, 'max_latency_ms': MAX_LATENCY_MS}
+
+@app.post('/v1/predict')
+async def predict(request: InferenceRequest):
+    global REQUEST_COUNT, MAX_LATENCY_MS
+    version = 'llm-v2' if request.model_version == 'latest' else request.model_version
+    if version not in MODEL_REGISTRY:
+        raise HTTPException(status_code=404, detail='Unknown model version')
+    start = time.perf_counter()
+    result = MODEL_REGISTRY[version](request.inputs)
+    elapsed_ms = (time.perf_counter() - start) * 1000
+    REQUEST_COUNT += 1
+    MAX_LATENCY_MS = max(MAX_LATENCY_MS, elapsed_ms)
+    return {'version': version, 'result': result, 'latency_ms': round(elapsed_ms, 3)}
+```
+
+Now the step-by-step walkthrough:
+
+- `InferenceRequest` validates input and lets callers pin a version or request 'latest' — that single field is what makes traffic splitting possible.
+- `MODEL_REGISTRY` maps names to callables; changing an entry is an atomic, in-process version swap with no restart, mirroring the zero-downtime goal from the Netflix case [1].
+- `/health` is the Kubernetes liveness and readiness probe — without it, a rollout is flying blind [2].
+- `/metrics` exposes counters and latency, echoing the lesson that nine metrics are not enough when 40+ exist [1].
+- `/v1/predict` times each call, updates counters, and returns the version alongside latency so clients can verify which model actually answered.
+
+💡 Insight: keep the contract boring and stable. Netflix's win came from making XGBoost and LLMs speak the same gRPC language, not from clever model code [1].
+
+## Lessons Learned — Battle Scars And Tomorrow's Moves
+
+After following that path, a few scars are worth naming out loud.
+
+- **Battle scar #1 — benchmark trap:** single-request tests hide concurrency failures; load-test batch behavior before shipping [1].
+- **Battle scar #2 — metric blind spot:** default bridges expose only a fraction of runtime metrics, so wire the full endpoint before an incident does it for you [10].
+- **Battle scar #3 — cold start tax:** downloading weights on the first request turns a healthy pod into a slow one; pre-warm instead [1].
+- **Battle scar #4 — wrong-layer tuning:** adding GPUs will not fix queueing or routing [2].
+
+🎯 Key Point: deployment gets the artifact there; serving decides whether anyone notices it is there.
+
+So what changes tomorrow? Draw the boundary explicitly in the next design doc, attach a latency budget to every model ticket, and make rollback a one-command action rather than a prayer. Pro tip: expose the metrics the runtime actually produces, not the narrow set a bridge happens to surface. If this feels overwhelming, start with that one step — everything else becomes easier once the graph tells the truth.
+
+---
+
+## Deployment to Serving Flow
+
+```mermaid
+flowchart TD
+    A[Code Commit] --> B[CI/CD Pipeline]
+    B --> C[Build Immutable Image]
+    C --> D[Push to Registry]
+    D --> E[Kubernetes Rolling Deploy]
+    E --> F[Warm Model Weights]
+    F --> G[Model Server Pods]
+    G --> H[Envoy / gRPC Router]
+    H --> I{Version Route}
+    I -->|XGBoost v1| J[TorchServe / TF Serving]
+    I -->|LLM v2| K[vLLM Runtime]
+    J --> L[Prediction Response]
+    K --> M[Constrained Decoding + KV Cache]
+    M --> N[Prediction Response]
+    E --> O[Unified Metrics Endpoint]
+    O --> P[Prometheus + Autoscaler]
+    P --> Q{Threshold Breached?}
+    Q -->|Yes| R[Atomic Multi-Region Rollback]
+    Q -->|No| G
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+The Netflix story began with a green dashboard and ended with a serving layer that stayed flat under concurrency [1]. The journey from 'it is deployed' to 'it is serving well' runs through CI/CD, Kubernetes, versioned runtimes, and honest metrics — not through a bigger model. Next time a deploy looks fine, ask the uncomfortable question: what happens at 10K QPS with a 50ms budget? That single question separates shipping a model from operating one, and it is the insight worth taking into the next design review.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/in-house-llm-serving-at-netflix-a5a8e799ea2c) — article
+2. [Kubernetes Documentation — Concepts](https://kubernetes.io/docs/concepts/overview/) — documentation
+3. [TensorFlow Serving GitHub Repository](https://github.com/tensorflow/serving) — documentation
+4. [TorchServe GitHub Repository](https://github.com/pytorch/serve) — documentation
+5. [BentoML GitHub Repository](https://github.com/bentoml/BentoML) — documentation
+6. [MLflow GitHub Repository](https://github.com/mlflow/mlflow) — documentation
+7. [Amazon SageMaker Developer Guide](https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html) — documentation
+8. [gRPC — Wikipedia](https://en.wikipedia.org/wiki/GRPC) — documentation
+9. [vLLM GitHub Repository](https://github.com/vllm-project/vllm) — documentation
+10. [Triton Inference Server GitHub Repository](https://github.com/triton-inference-server/server) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
