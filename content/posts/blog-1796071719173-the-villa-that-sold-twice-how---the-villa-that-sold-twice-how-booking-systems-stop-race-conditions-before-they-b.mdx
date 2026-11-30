@@ -1,0 +1,193 @@
+---
+id: blog-1796071719173-the-villa-that-sold-twice-how-
+title: "The Villa That Sold Twice: How Booking Systems Stop Race Conditions Before They Break Trust"
+slug: the-villa-that-sold-twice-how-booking-systems-stop-race-conditions-before-they-b
+date: "2026-11-30"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Two guests, one villa, and a 400ms race: learn how isolation levels, MVCC, and row locks stop double bookings—and what Booking.com learned moving 20TB."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Booking.com incident report
+    url: "https://www.cockroachlabs.com/customers/booking-com/"
+    type: article
+  - title: "PostgreSQL Documentation: Transaction Isolation"
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: SELECT and FOR UPDATE"
+    url: "https://www.postgresql.org/docs/current/sql-select.html"
+    type: documentation
+  - title: Multiversion Concurrency Control
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: article
+  - title: Optimistic Concurrency Control
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: article
+  - title: ACID
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: article
+  - title: Serializability
+    url: "https://en.wikipedia.org/wiki/Serializability"
+    type: article
+  - title: "CockroachDB Documentation: Transactions"
+    url: "https://www.cockroachlabs.com/docs/stable/transactions"
+    type: documentation
+  - title: "Amazon DynamoDB: Working with Items and Conditional Writes"
+    url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Explicit Locking"
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+At 2:14 a.m., a booking service cheerfully confirms two guests for the same beachfront villa. Neither request was malicious. Neither database node was down. The system simply let two transactions read the same empty calendar and both believe they had won. Booking.com learned this lesson at enormous scale when its Connected Trip initiative pushed reservation data into Cassandra, then discovered that reservations are stubbornly transactional [1]. This is the story of why double bookings happen, how isolation levels and MVCC actually work, and the locking pattern that keeps availability honest under load.
+
+---
+
+> ### Real-World Case — Booking.com
+>
+> Booking.com built its centralized 'Order Platform' to hold all reservation data for its 'Connected Trip' initiative, initially on Cassandra because years of running sharded MySQL had caused complex app logic and master-failover downtime. But reservations are transactional by nature, and the NoSQL approach forced highly denormalized models plus an application-level locking layer built on Cassandra lightweight transactions.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Cassandra lacks true ACID transactions and offers only row-level isolation, which is insufficient for multi-step read-modify-write operations spanning multiple rows or partitions. Their lightweight-transaction locking sometimes timed out in ways that made it impossible to tell whether the booking genuinely failed a condition or the infrastructure had an issue — dangerous ambiguity for reservation correctness. They also had to keep OpenSearch in sync via massive data replication, driving up operational cost and complexity. |
+> | **Solution** | Booking.com migrated the Order Platform to CockroachDB, a distributed SQL database that provides strong ACID guarantees with serializable isolation and MVCC across regions. Running a single cluster across three regions (Frankfurt and London primary, Ireland as extra compute) let them keep data strongly consistent while staying highly available, and native CDC plus secondary indexes removed the need for the extra cross-check and OpenSearch sync services. |
+> | **Outcome** | Successfully migrated roughly 20TB of reservation data to CockroachDB, running across 3 regions with 99.999% availability and a 99.99998% write SLI. The change simplified application logic by eliminating extra cross-checks and auxiliary sync services, and allowed nodes to go down without disrupting service while scaling horizontally by adding nodes. |
+> | **Lesson** | For booking/reservation data, strong ACID and serializable isolation are non-negotiable even at some cost to raw write availability; building correctness on a store that only offers row-level isolation forces fragile application-level locking. Crucially, a lock that can time out ambiguously is worse than no lock — you cannot distinguish a legitimate conflict from an infrastructure failure — so it is safer to let the database guarantee serializability than to hand-roll coordination. |
+
+---
+
+## Hook — The 400-Millisecond Window That Sold a Villa Twice
+
+It starts with a green checkmark. A traveler taps Confirm, the spinner spins, and a calm confirmation screen appears: your villa is booked. Somewhere else, another traveler does the same thing at almost the same instant. Both see the same empty calendar. Both get the same cheerful success message. Neither is lying; the system genuinely believed both requests were valid. That is the quiet horror of a race condition in a booking system. The database was available, the API returned 200 OK, and the business still lost. The question is not whether two requests can overlap. They will. The question is what your system does in the 400 milliseconds when they do.
+
+## Problem — When Two Clicks Become One Nightmare
+
+Double bookings are rarely caused by a dramatic outage. They are caused by a tiny gap between reading and writing. Your code checks whether a property is available, then inserts a reservation. In between, another request reads the same availability, sees the same green light, and inserts its own reservation. This is the classic check-then-act race, and it is especially dangerous because every individual query looks correct. The stakes are not abstract: displaced guests, refunds, support tickets, and a trust hit that no retry can undo. ACID gives you the vocabulary for the fix—atomicity, consistency, isolation, durability—but isolation is the lever that decides which anomalies your application must tolerate [6]. Read replicas make the temptation worse. They scale reads beautifully, but a replica can be milliseconds behind, and milliseconds are exactly where double bookings live. So how do you keep availability checks fast without letting them lie?
+
+## Real-World Case — Booking.com and the 20TB Reservation Bet
+
+Booking.com ran into this tension at a scale that makes most systems feel like a side project. For years, the company ran sharded MySQL, and the operational cost showed up as complex application logic and downtime during master failover. To support its Connected Trip initiative, Booking.com built a centralized Order Platform to hold all reservation data. The first instinct was Cassandra: horizontally scalable, proven, and great at writes. There was just one problem. Reservations are transactional by nature. Cassandra pushed the team toward highly denormalized models and an application-level locking layer built on lightweight transactions. In other words, the application had to recreate the guarantees a relational database gives for free. The turning point was a migration of roughly 20TB of reservation data to CockroachDB, running across three regions with 99.999% availability and a 99.99998% write SLI [1]. The change simplified application logic, removed extra cross-checks and auxiliary sync services, and allowed nodes to go down without disrupting service [1][8]. Notice what did not happen: Booking.com did not make the race condition disappear with a bigger cache. It chose a database whose transaction model matched the shape of the problem.
+
+## Deep Dive — Isolation Levels, MVCC, and the Locking Toolkit
+
+Building on that lesson, the technical decision comes down to isolation and concurrency control. PostgreSQL defaults to READ COMMITTED, which is fast but allows non-repeatable reads and phantoms. REPEATABLE READ gives each transaction a stable snapshot, while SERIALIZABLE adds predicate protection so concurrent transactions behave as if they ran one after another [2]. MVCC is the engine underneath: readers see a consistent snapshot without blocking writers, which is why availability checks can stay fast under load [4]. But MVCC alone does not stop two transactions from writing conflicting reservations. That is where concurrency control enters.
+
+| Strategy | How it works | Best fit | Main cost |
+|---|---|---|---|
+| Pessimistic locking | Lock the row or range before checking | Hot properties with frequent conflicts | Waiting, deadlocks, lower throughput |
+| Optimistic concurrency | Read a version, write only if it is unchanged | Low-conflict workloads and read-heavy calendars | Retries under contention |
+| SERIALIZABLE | Database detects dangerous interleavings | Correctness-critical transactions | More aborts and retry handling |
+
+Optimistic concurrency control is attractive because it avoids holding locks during user think time: read the version, then update with a WHERE version = expected clause [5]. Pessimistic locking is blunt but effective: SELECT ... FOR UPDATE locks the selected row until the transaction ends [3]. PostgreSQL also offers explicit locks and advisory locks for cases where row-level locks are too coarse or too narrow [10]. SERIALIZABLE is the strongest guarantee, but it is not a magic spell. It converts some races into serialization failures, and if your application does not retry those failures, you have simply traded a double booking for a 500 error [7].
+
+⚠️ Watch Out: Locking the wrong row is worse than not locking at all. If your availability model stores one row per property, two guests booking different weeks will fight over the same lock. If it stores one row per night, you must lock every night in the range in a deterministic order to avoid deadlocks.
+
+💡 Insight: The fastest correct system is usually not the one with the fewest locks. It is the one with the smallest lock scope and a retry path that users never notice.
+
+## Workflow — A Booking Pipeline That Refuses to Guess
+
+Here is the workflow that turns those ideas into a repeatable booking pipeline. The sequence diagram below shows two guests racing for the same property, and the exact moment one request wins and the other is told the truth.
+
+1. Accept the request with an idempotency key so a network retry cannot create a second booking [9].
+2. Begin a transaction and lock the availability row for the property—or the specific night rows—using SELECT ... FOR UPDATE [3].
+3. Read the current version and availability inside the lock.
+4. Check for overlapping reservations with a range predicate, not just a boolean flag.
+5. Insert the reservation and increment the version.
+6. Commit, then invalidate the availability cache only after the commit succeeds.
+7. On serialization failure or lock timeout, retry with exponential backoff and jitter.
+
+The critical detail is step 6. Caching availability is essential for read throughput, but a cache populated before commit can advertise a villa that is already gone. Invalidate after commit, and treat the cache as an optimization—not the source of truth. This is also why Booking.com's move mattered: a transactional store let the database enforce ordering instead of asking every service to remember a dozen cross-checks [1][8].
+
+## Code Example — Locking, Versioning, and Retrying in PostgreSQL
+
+The following Python example uses PostgreSQL and psycopg2 to implement the core of that workflow. It locks the availability row, verifies the optimistic version, checks for overlapping date ranges, writes the reservation, and retries transient conflicts with backoff. The goal is not to hide concurrency; it is to make concurrency safe and observable.
+
+## Lessons Learned — What to Carry Into Your Next Booking System
+
+The journey from a cheerful confirmation screen to a correct booking system is mostly about refusing to trust a read that is not protected by a write. Here is what to carry forward:
+
+- **Model availability at the right granularity.** One row per property is simple until two guests want different weeks. One row per night is more flexible but requires ordered locking.
+- **Use the database for what it is good at.** Reservations are transactional. If your store cannot express a transaction, your application will eventually grow a fragile locking layer [1][8].
+- **Pair locks with versions.** Locks serialize writers; version columns catch stale reads and lost updates [5].
+- **Retry is part of the design.** SERIALIZABLE without retries is just a fancier failure mode [2][7].
+- **Cache after commit, not before.** A stale availability cache is a double-booking generator with excellent latency.
+- **Measure contention.** Track lock waits, retry rates, and 409 responses per property. Hot rows are product signals, not just database problems.
+
+🔥 Hot Take: Most teams do not need a distributed lock service to stop double bookings. They need a correct transaction boundary, a range-aware check, and the discipline to retry. Distributed locks add a new failure domain; the database already has one.
+
+Many developers discover this pattern only after an incident. The better path is to design for it before the first angry support ticket. Start with the smallest lock scope that preserves correctness, add idempotency at the edge, and make conflicts visible in your metrics.
+
+---
+
+## Double-Booking Prevention Sequence
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant G1 as Guest A
+    participant G2 as Guest B
+    participant API as Booking API
+    participant DB as PostgreSQL
+    participant C as Availability Cache
+
+    G1->>API: POST /bookings (villa 42, Jul 10-14)
+    G2->>API: POST /bookings (villa 42, Jul 10-14)
+    API->>DB: BEGIN
+    API->>DB: SELECT ... FOR UPDATE (availability row)
+    DB-->>API: row locked, version = 7
+    API->>DB: check overlapping reservations
+    DB-->>API: no conflict
+    API->>DB: INSERT reservation + UPDATE version = 8
+    API->>DB: COMMIT
+    DB-->>API: success
+    API->>C: invalidate villa 42 availability
+    API-->>G1: 201 Created
+
+    API->>DB: BEGIN (Guest B)
+    API->>DB: SELECT ... FOR UPDATE (waits for lock)
+    DB-->>API: row acquired, version = 8
+    API->>DB: check overlapping reservations
+    DB-->>API: conflict found
+    API->>DB: ROLLBACK
+    API-->>G2: 409 Conflict + retry guidance
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Back at 2:14 a.m., the difference between a successful booking and a public apology is not luck. It is a transaction that locks the right row, checks the right range, and knows how to retry when the world refuses to cooperate. Booking.com's migration shows the same lesson at 20TB scale: when reservations are the product, the storage layer has to understand transactions [1]. Tomorrow, audit one check-then-act path in your own system. Ask what happens when two requests arrive in the same millisecond. If the answer is a shrug, you have found your next project. The memorable takeaway: availability is a read, but a booking is a promise—and promises need isolation.
+
+---
+
+## References
+
+1. [Booking.com incident report](https://www.cockroachlabs.com/customers/booking-com/) — article
+2. [PostgreSQL Documentation: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+3. [PostgreSQL Documentation: SELECT and FOR UPDATE](https://www.postgresql.org/docs/current/sql-select.html) — documentation
+4. [Multiversion Concurrency Control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — article
+5. [Optimistic Concurrency Control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — article
+6. [ACID](https://en.wikipedia.org/wiki/ACID) — article
+7. [Serializability](https://en.wikipedia.org/wiki/Serializability) — article
+8. [CockroachDB Documentation: Transactions](https://www.cockroachlabs.com/docs/stable/transactions) — documentation
+9. [Amazon DynamoDB: Working with Items and Conditional Writes](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html) — documentation
+10. [PostgreSQL Documentation: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
