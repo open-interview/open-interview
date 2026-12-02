@@ -1,0 +1,179 @@
+---
+id: blog-1796189169657-the-last-room-on-airbnb-how-to
+title: "The Last Room on Airbnb: How to Stop Double Bookings Before They Stop You"
+slug: the-last-room-on-airbnb-how-to-stop-double-bookings-before-they-stop-you
+date: "2026-12-02"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Learn how to prevent double bookings with SERIALIZABLE isolation, row locks, MVCC, and retries, inspired by Shopify's inventory reservation rebuild."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: "Shopify Engineering: Scaling Inventory Reservations"
+    url: "https://shopify.engineering/scaling-inventory-reservations"
+    type: article
+  - title: "PostgreSQL Documentation: Transaction Isolation"
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Explicit Locking"
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Introduction to MVCC"
+    url: "https://www.postgresql.org/docs/current/mvcc-intro.html"
+    type: documentation
+  - title: "Wikipedia: ACID"
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: "Wikipedia: Multiversion Concurrency Control"
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: "Wikipedia: Optimistic Concurrency Control"
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: "Wikipedia: Two-Phase Locking"
+    url: "https://en.wikipedia.org/wiki/Two-phase_locking"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+When Shopify rebuilt its inventory reservation system, the stakes were brutally clear: two buyers could never claim the same last unit during checkout [1]. For years, a split-brain design between Redis counters and a MySQL ledger meant payments could succeed without inventory ever being deducted, or inventory could vanish while still appearing reserved. The rebuilt system survived Black Friday 2025's record $5.1 million-per-minute peak with no oversells [1]. If you're building a booking platform like Airbnb, the same nightmare applies - two guests, one property, one weekend, and zero room for error.
+
+---
+
+> ### Real-World Case — Shopify
+>
+> Shopify's checkout must reserve inventory during payment so two buyers can never claim the same last unit. For years this oversell protection ran on Redis, with the quantity counter in Redis and the authoritative inventory ledger in MySQL. Because those are two separate systems, the claim step (mark reserved, then permanently deduct inventory) could not be wrapped in one atomic operation, so a payment could succeed while inventory was never deducted, or inventory could be deducted while still shown as reserved.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Guarantee ACID correctness and prevent both overselling (two buyers win the same unit) and underselling (a unit is deducted but still held as reserved) at enormous concurrency. On Black Friday 2025 Shopify merchants peaked at $5.1 million in sales per minute, and every inventory-touching checkout runs through this path. Early designs with a single row and a quantity column buckled under contention. |
+> | **Solution** | Shopify moved reservations into the same MySQL database as the inventory ledger so reserve and claim are one ACID transaction. Instead of one row per item with a quantity, they used one row per sellable unit and claimed units with SELECT ... FOR UPDATE SKIP LOCKED, so competing transactions skip locked rows instead of serializing behind them. They bounded the pool at 1,000 rows per item/location to keep the SKIP LOCKED scan fast, switched the reservation transactions from MySQL's default REPEATABLE READ to READ COMMITTED to avoid gap/supremum locks that blocked replenishment and caused deadlocks, used a composite primary key to cut two row locks down to one, standardized lock ordering (DELETE from the units table before INSERT into reserved_quantities), and batched multi-line-item reservations with UNION ALL. They cut over gradually via shadow mode, dual-writing to Redis and MySQL before making MySQL the source of truth with a revert kill switch. |
+> | **Outcome** | The rebuild hit Shopify's high-throughput peak-traffic targets with no oversells, and the system held during Black Friday 2025's record $5.1 million-per-minute peak. The bounded 1,000-row pool kept the hot-item query fast; cleanup of unrelated checkout-path code removed 50% of reads and 33% of transactions on the primary database, and during flash sales writer CPU stayed under 50% with reader CPU under 16%. The real bottleneck turned out not to be queries or CPU but connection-pool exhaustion across the checkout path. |
+> | **Lesson** | The counterintuitive insight is that a specialized coordination layer like Redis was not required for high-throughput mutual exclusion; the database row you are already going to write is the best lock you will ever have, because it can participate in the same ACID transaction as the ledger. Two subtleties make it work: lowering isolation to READ COMMITTED (not raising it to SERIALIZABLE) avoided InnoDB gap locks, and the true scaling ceiling was connection hold time in code nobody was looking at, not the reservation queries themselves. As the post puts it: if the numbers don't add up, instrument the full path, because the answer is often in the plumbing, not the engine. |
+
+---
+
+## Hook — The Race Condition Hiding in Plain Sight
+
+Picture a popular cabin listed for a holiday weekend. Two guests open the same listing, see the same available dates, and hit "Book" within milliseconds of each other. Without careful transaction handling, both requests read availability as open, both proceed to payment, and both get confirmed. Congratulations - you've just sold the same night twice.
+
+This is not a hypothetical edge case. It is the default outcome when concurrent writes meet naive database logic. The scary part? Everything looks fine in testing, where requests arrive one at a time. The bug only shows up when traffic spikes, exactly when your platform can least afford it. Sound familiar?
+
+## Problem — When Two Guests Click "Book" at the Same Time
+
+Building on that race condition, the core challenge is coordinating concurrent transactions against shared state. A booking system must guarantee that availability checks and reservation writes happen as one atomic decision. In database terms, this is where ACID properties - atomicity, consistency, isolation, and durability - stop being textbook acronyms and start being business requirements [5].
+
+The tension is real: strong isolation prevents double bookings, but it can reduce throughput and increase contention. Weak isolation keeps the system fast, but it opens the door to anomalies like lost updates, phantom reads, and write skew. For a marketplace like Airbnb, the cost of an overbooking - refunds, support escalations, damaged trust - almost always outweighs the cost of a slightly slower transaction. The question is not whether to protect correctness, but how to do it without grinding availability checks to a halt.
+
+## Real-World Case — Shopify
+
+This tension is exactly what Shopify confronted in its checkout inventory system. For years, inventory reservations relied on Redis for quantity counters while MySQL held the authoritative ledger. Because these were two separate systems, the claim step - marking inventory reserved and then permanently deducting it - could not be wrapped in a single atomic operation [1]. The result was a dangerous gap: a payment could succeed while inventory was never deducted, or inventory could be deducted while still shown as reserved.
+
+Shopify's rebuild targeted high-throughput peak traffic with a design that eliminated oversells. During Black Friday 2025, the system held firm at a record $5.1 million-per-minute peak. A bounded 1,000-row pool kept hot-item queries fast, and cleanup of unrelated checkout-path code removed 50% of reads and 33% of transactions on the primary database. During flash sales, writer CPU stayed under 50% and reader CPU under 16%. The most revealing lesson? The real bottleneck was not queries or CPU - it was connection-pool exhaustion across the checkout path [1]. For anyone designing booking transactions, that is a reminder that correctness and capacity planning are inseparable.
+
+## Deep Dive — Isolation Levels, Locks, and MVCC Under the Hood
+
+So how do you get atomic, correct bookings without creating a bottleneck? The answer starts with isolation levels. PostgreSQL defines four isolation levels, but SERIALIZABLE is the strictest: it guarantees that concurrent transactions behave as if they executed one at a time [2]. That eliminates the anomalies - dirty reads, non-repeatable reads, and phantoms - that can let two bookings slip through.
+
+However, isolation alone is not the whole story. Under the hood, PostgreSQL uses Multiversion Concurrency Control (MVCC), which lets readers see a consistent snapshot of data without blocking writers [4][6]. This is powerful for availability checks: you can read the calendar quickly from a snapshot while writes are happening elsewhere. But when it's time to actually claim dates, snapshots are not enough. That's where explicit row-level locking enters.
+
+Using `SELECT FOR UPDATE` locks the specific availability rows for the dates being booked, preventing other transactions from modifying them until the current transaction commits or rolls back [3][8]. Pair this with optimistic concurrency control - a version column that detects conflicting updates - and you get a layered defense: locks for the critical write path, version checks for safety, and retries for contention [7]. The tradeoff is clear: SERIALIZABLE plus row locks can increase lock contention on hot properties, so you need retry logic with exponential backoff and careful monitoring to keep the system responsive.
+
+## Workflow — A Booking Flow That Refuses to Double-Book
+
+With the principles in place, the practical workflow becomes a disciplined sequence. First, begin a SERIALIZABLE transaction and read availability for the requested date range. MVCC makes this snapshot read efficient, but treat it as a preliminary check, not a guarantee [4]. Next, lock the exact availability rows with `SELECT FOR UPDATE` so no competing transaction can alter those dates mid-booking [3].
+
+Then comes the decisive moment: validate that every night is still available, write the booking record, and update the availability rows in the same transaction. If any step fails - a serialization conflict, a lock timeout, or a validation error - roll back and retry with exponential backoff. On success, commit, invalidate caches, and confirm to the guest. The diagram below maps this flow, including the retry loop that keeps hot properties from collapsing under contention.
+
+```mermaid
+flowchart TD
+    A[Guest requests booking] --> B[Begin SERIALIZABLE transaction]
+    B --> C[Snapshot read: check availability]
+    C --> D{Dates available?}
+    D -- No --> E[Return unavailable]
+    D -- Yes --> F[SELECT FOR UPDATE on availability rows]
+    F --> G{Lock acquired & still available?}
+    G -- No --> H[Rollback & retry with backoff]
+    G -- Yes --> I[Insert booking record]
+    I --> J[Update availability / version]
+    J --> K[Commit transaction]
+    K --> L[Invalidate cache & confirm]
+    H --> B
+```
+
+💡 **Insight:** Keep the locked section small. Fetch data, validate quickly, write, and commit. The longer a transaction holds locks, the more you invite the connection-pool exhaustion Shopify warned about [1].
+
+## Code Example — Reserving a Property with SERIALIZABLE Safety
+
+Here is how that workflow translates into code. The example uses Python with PostgreSQL, but the pattern applies to any relational database that supports SERIALIZABLE isolation and row-level locks. Notice three key moves: set the isolation level up front, lock the date rows before writing, and retry on serialization failures.
+
+The retry loop is not optional polish - it is part of correctness under contention. When PostgreSQL detects a serialization conflict, it aborts the transaction and expects the application to retry [2]. Exponential backoff spreads out competing retries so a hot listing doesn't turn into a thundering herd. Combined with application-level validation, this gives you an all-or-nothing booking path: either every requested night is reserved atomically, or nothing changes.
+
+## Lessons Learned — What to Do Before the Next Flash Sale
+
+Stepping back from the code, the big lesson is that double-booking prevention is a systems problem, not just a SQL trick. Shopify's experience shows that atomicity across boundaries matters, and that scaling bottlenecks often appear in unexpected places like connection pools, not just query plans [1].
+
+Here are the takeaways to carry into your next design review:
+
+- **Make the critical write path atomic.** Use SERIALIZABLE transactions for booking commits, and avoid split-brain architectures where reservation state lives in separate systems without a transactional boundary [2][5].
+- **Lock narrowly, commit quickly.** Use `SELECT FOR UPDATE` only on the rows you need, and keep transactions short to reduce contention [3].
+- **Design for retries.** Serialization failures are normal under load; exponential backoff and idempotent booking logic turn them from outages into minor delays [7].
+- **Watch the system, not just the query.** Monitor lock contention, transaction retries, and connection-pool saturation. Shopify found the real limit in pool exhaustion, not CPU [1].
+- **Cache carefully.** Read replicas and caches speed up availability browsing, but every successful booking must invalidate or update cached availability immediately.
+
+If this feels like a lot of moving parts, you're not alone. The good news is that the pattern is well understood: strong isolation for correctness, MVCC for read performance, optimistic safeguards for resilience, and observability for survival. Build it before the holiday rush, not during it.
+
+---
+
+## Booking Transaction Flow
+
+```mermaid
+flowchart TD
+    A[Guest requests booking] --> B[Begin SERIALIZABLE transaction]
+    B --> C[Snapshot read: check availability]
+    C --> D{Dates available?}
+    D -- No --> E[Return unavailable]
+    D -- Yes --> F[SELECT FOR UPDATE on availability rows]
+    F --> G{Lock acquired & still available?}
+    G -- No --> H[Rollback & retry with backoff]
+    G -- Yes --> I[Insert booking record]
+    I --> J[Update availability / version]
+    J --> K[Commit transaction]
+    K --> L[Invalidate cache & confirm]
+    H --> B
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Double bookings aren't a mystery bug - they're what happens when concurrent systems are asked to be 'mostly correct.' The fix is a deliberate combination of SERIALIZABLE isolation, row-level locks, optimistic version checks, and disciplined retry handling. Before your next traffic spike, audit your booking path for atomic boundaries, shorten lock durations, and load-test for connection-pool exhaustion. The best time to prevent the last-room race condition is before two guests click "Book" at the same second.
+
+---
+
+## References
+
+1. [Shopify Engineering: Scaling Inventory Reservations](https://shopify.engineering/scaling-inventory-reservations) — article
+2. [PostgreSQL Documentation: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+3. [PostgreSQL Documentation: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+4. [PostgreSQL Documentation: Introduction to MVCC](https://www.postgresql.org/docs/current/mvcc-intro.html) — documentation
+5. [Wikipedia: ACID](https://en.wikipedia.org/wiki/ACID) — documentation
+6. [Wikipedia: Multiversion Concurrency Control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+7. [Wikipedia: Optimistic Concurrency Control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+8. [Wikipedia: Two-Phase Locking](https://en.wikipedia.org/wiki/Two-phase_locking) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

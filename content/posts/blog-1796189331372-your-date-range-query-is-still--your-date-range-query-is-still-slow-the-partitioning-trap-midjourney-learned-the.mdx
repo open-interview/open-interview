@@ -1,0 +1,144 @@
+---
+id: blog-1796189331372-your-date-range-query-is-still
+title: "Your Date-Range Query Is Still Slow: The Partitioning Trap Midjourney Learned the Hard Way"
+slug: your-date-range-query-is-still-slow-the-partitioning-trap-midjourney-learned-the
+date: "2026-12-02"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how Midjourney's 8TB Postgres partition incident reveals why your date-range query is still slow, and how to read EXPLAIN to fix it fast."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Midjourney incident report
+    url: "https://www.kylehailey.com/post/postgres-partition-pains-lockmanager-waits"
+    type: blog
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: VACUUM"
+    url: "https://www.postgresql.org/docs/current/sql-vacuum.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: pg_locks View"
+    url: "https://www.postgresql.org/docs/current/view-pg-locks.html"
+    type: documentation
+  - title: "Wikipedia: Database Index"
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+  - title: "Wikipedia: B-tree"
+    url: "https://en.wikipedia.org/wiki/B-tree"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+By early 2023, Midjourney's Postgres work-queue table had quietly grown to 8TB, absorbing 8,000-10,000 queries per second and roughly 10 million new rows every day [1]. The team did the textbook thing and converted it to daily time-range partitions, only to watch queries acquire hundreds of locks each and, on May 6, 2023, trigger 1,000 fetch errors per second [1]. If you have ever assumed that partitioning automatically makes a slow date-range query fast, this story is for you. The lesson hiding inside those 150,000 locks is the same one a 100M-row interview question is really testing: partitioning is a storage decision, while query speed is an execution-plan decision.
+
+---
+
+> ### Real-World Case — Midjourney
+>
+> By 2023 Midjourney's Postgres orders/work-queue table had grown to 8TB, handling 8,000-10,000 queries per second and about 10 million new records per day (with ~3 updates each). Lookup queries were slowing, and adding a single index concurrently took 12 hours, so the team converted the table to daily time-range partitions on April 1, 2023 to improve query speed and maintenance.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Even after date-based partitioning, queries filtering a narrow date range were still slow and eventually caused a production outage. The team needed to understand why partition pruning wasn't delivering the expected speedup and why a query targeting a specific day was still doing so much work. |
+> | **Solution** | They inspected query plans and lock behavior (pg_locks, pg_stat_activity) and found the real cost was lock multiplication: each partition had 22 indexes, so touching 10 partitions required >220 locks per query, and at 40 partitions it was 880 locks per query. Crucially, even when queries explicitly limited the date range, Postgres still enforced locks on every partition because pruning happened at execution time rather than plan time. They collapsed daily partitions into weekly partitions to reduce partition count, cut back on partitions/indexes, and used concurrent detach strategies (PG14+) to avoid locking the parent table during maintenance. |
+> | **Outcome** | At 12 partitions, queries acquired >220 locks each; by 40 daily partitions it reached 880 locks per query. The May 6, 2023 incident produced 1,000 fetch errors per second, 500 sessions waiting on LWLock:LockManager, and 150,000 locks. Detaching 7 partitions and converting daily partitions to weekly partitions reduced lock overhead and restored stable operation; vacuuming also became faster and partition-by-partition. |
+> | **Lesson** | Partitioning is not automatically a win: verify in EXPLAIN that pruning happens at plan time, not just execution time, and account for the hidden cost of partitions multiplied by indexes. Coarser partitions (weekly vs daily) and fewer indexes can beat fine-grained partitioning on a high-QPS table, because every candidate partition and its indexes can add locks even when the date filter looks narrow. |
+
+---
+
+## Hook — The 8TB Table That Fought Back
+
+Picture a table so large that adding a single index takes twelve hours. That was Midjourney's reality in early 2023: an 8TB orders-and-work-queue table ingesting about 10 million rows a day, with each row touched by roughly three updates [1]. Lookups that once felt instant started to drag, and every schema change became a scheduled event with real risk. The team reached for the standard playbook — partition by time — and shipped it on April 1, 2023. It looked like a win. Then the lock counts started climbing, and the database had other plans.
+
+## Problem — Partitioning Is Not a Performance Switch
+
+The interview question sounds academic: a 100M-row table partitioned by date, a query filtering a specific range, and yet it is still slow. In production, that 'still slow' is a product problem — dashboards lag, alerts fire late, and support tickets pile up. The trap is assuming partitioning is a performance switch. It is really a maintenance and pruning strategy. If the planner cannot eliminate partitions, it scans them all. If those partitions lack the right indexes, you get sequential scans. If the surviving rows still need sorting, you pay for a sort on top of everything else. Each of these failures looks identical from the outside — a slow query — but they demand completely different fixes. That is why the very first move is never 'add an index'; it is 'read the plan.'
+
+## Real-World Case — Midjourney's LockManager Storm
+
+Midjourney moved its 8TB table to daily time-range partitions in April 2023 and immediately gained faster queries and easier vacuuming [1]. But partitions are separate relations, and every relation touched means more locks. At just 12 partitions, queries acquired more than 220 locks each; by 40 daily partitions, that climbed to 880 locks per query [1]. Under heavy concurrency the lock manager became the bottleneck. The May 6, 2023 incident was brutal: 1,000 fetch errors per second, 500 sessions waiting on LWLock:LockManager, and roughly 150,000 locks held at once [1]. The fix was not a magical index. The team detached 7 partitions and merged daily partitions into weekly ones, cutting lock overhead and restoring stability, while vacuuming stayed fast and incremental [1]. The takeaway is counterintuitive: more partitions gave better pruning but worse concurrency, and the sweet spot was coarser granularity.
+
+## Deep Dive — Reading the Plan Like a Detective
+
+Start with EXPLAIN (ANALYZE, BUFFERS) so you see real timings, actual row counts, and page reads [3]. The first thing to verify is partition pruning: PostgreSQL should report only the partitions your predicate actually needs, driven by the range key [2]. If it scans every partition, your predicate is likely not sargable — a function wrapping the date column, a type mismatch, or a missing constraint will silently disable pruning. Next, check whether each surviving partition uses an index or falls back to a sequential scan. A composite index on (event_date, status) lets the planner seek directly to the relevant date slice and filter status within it, instead of scanning a whole partition [4]. Locking a B-tree's ordered structure is also why range predicates benefit from ordering [9]. However, an index only helps if its column order matches your WHERE and ORDER BY patterns; reversed order often defeats the seek. Then look for expensive sorts or hash aggregates. If you ORDER BY created_at but index on event_date, the database must sort the result set. Finally, remember physical layout: CLUSTER rewrites a table to match an index order, improving locality for range reads [5], while regular VACUUM keeps bloat and visibility-map overhead in check [6]. ⚠️ Watch Out: composite indexes speed reads but add write amplification, which matters on a table taking millions of writes a day. And on partitioned tables, each extra partition adds lock and planning overhead — exactly the trap that bit Midjourney [1][7]. Here is the real tradeoff:\n\n| Option | Read speed | Write cost | Lock overhead |\n|---|---|---|---|\n| More, smaller partitions | Best pruning | Moderate | High under concurrency |\n| Coarser partitions | Good pruning | Moderate | Lower |\n| Composite covering index | Excellent seeks | Higher per write | Minimal |\n| CLUSTER (one-off) | Better locality | Full rewrite | Brief lock |\n\n🎯 Key Point: partition granularity is a concurrency dial as much as a pruning dial.
+
+## Workflow — Diagnose Before You Optimize
+
+The reliable path is a loop, not a guess. Reproduce the slow query, capture its plan with runtime and buffer stats, and let the numbers tell you which failure mode you are in. The flowchart below tells that story: start at the slow query, branch on pruning, then index usage, then sort cost, and only then apply a fix and re-measure. 1) Run EXPLAIN (ANALYZE, BUFFERS) [3]. 2) Confirm partition pruning against the reported partition list [2]. 3) Check for sequential scans versus index scans. 4) Inspect sorts and aggregates. 5) If indexes are missing, add a composite index CONCURRENTLY so writes keep flowing [4]. 6) If locality is poor, cluster once [5], and keep vacuuming regularly [6]. 7) Re-run the same plan and diff the buffer counts — if reads did not drop, you fixed the wrong thing. The Mermaid diagram in this article visualizes that decision tree end to end.
+
+## Code Example — A Runnable Diagnosis Script
+
+The bash script below wraps the whole investigation in psql calls, so you can run it against a staging copy before touching production. It captures the annotated plan, creates a covering composite index without blocking writes, optionally clusters, and re-measures so you can prove the win with buffer counts instead of vibes. The explanation in the codeExample field walks through each step and the design decisions behind CONCURRENTLY and INCLUDE.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+First, never optimize before reading the plan; the same symptom hides three different diseases. Second, verify partition pruning explicitly — if the plan touches every partition, your predicate or constraints are the bug [2]. Third, build composite indexes that match your real access pattern, and consider INCLUDE columns to make them covering [4]. Fourth, treat partition count as a concurrency decision, not just a pruning one — Midjourney's lock explosion is the cautionary tale [1][7]. Fifth, cluster deliberately and vacuum consistently; physical layout and bloat affect range scans as much as indexes do [5][6]. 💡 Insight: the fastest query is the one that reads the fewest pages, and the plan tells you exactly which pages you are wasting. 🔥 Hot Take: adding an index to a slow partitioned query without checking pruning is like adding lanes to a road that is closed.
+
+---
+
+## Query Diagnosis and Optimization Loop
+
+```mermaid
+flowchart TD
+    A[Slow date-range query on 100M rows] --> B[EXPLAIN ANALYZE, BUFFERS]
+    B --> C{Partition pruning working?}
+    C -- No --> D[Fix predicate / constraints so pruning applies]
+    C -- Yes --> E{Index scan or Seq Scan?}
+    E -- Seq Scan --> F[Add composite index: date + filter column]
+    E -- Index Scan --> G{Expensive Sort or Hash?}
+    G -- Yes --> H[Align index order to ORDER BY / tune work_mem]
+    G -- No --> I[Check bloat, locks, and layout]
+    F --> J[CREATE INDEX CONCURRENTLY]
+    J --> K[Optionally CLUSTER for locality]
+    K --> L[VACUUM and maintain partitions]
+    H --> L
+    I --> L
+    L --> M[Re-run plan and diff buffer counts]
+    M --> B
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+Midjourney's story ends where your investigation should begin: with the plan, not with a reflex index. Partitioning gave them faster queries and easier vacuuming, but it also multiplied locks until the database buckled under 150,000 of them [1]. For your own 100M-row table, verify pruning, check index usage, hunt expensive sorts, then add a composite index and reconsider granularity with concurrency in mind. The one insight worth sharing with your team: a partition boundary is not a performance guarantee — it is a promise the planner still has to keep.
+
+---
+
+## References
+
+1. [Midjourney incident report](https://www.kylehailey.com/post/postgres-partition-pains-lockmanager-waits) — blog
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: VACUUM](https://www.postgresql.org/docs/current/sql-vacuum.html) — documentation
+7. [PostgreSQL Documentation: pg_locks View](https://www.postgresql.org/docs/current/view-pg-locks.html) — documentation
+8. [Wikipedia: Database Index](https://en.wikipedia.org/wiki/Database_index) — documentation
+9. [Wikipedia: B-tree](https://en.wikipedia.org/wiki/B-tree) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

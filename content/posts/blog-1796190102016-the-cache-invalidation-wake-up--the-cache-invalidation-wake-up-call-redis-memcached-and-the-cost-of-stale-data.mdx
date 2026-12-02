@@ -1,0 +1,163 @@
+---
+id: blog-1796190102016-the-cache-invalidation-wake-up
+title: "The Cache Invalidation Wake-Up Call: Redis, Memcached, and the Cost of Stale Data"
+slug: the-cache-invalidation-wake-up-call-redis-memcached-and-the-cost-of-stale-data
+date: "2026-12-02"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Learn cache invalidation for user profiles with Redis vs Memcached, write-through patterns, TTLs, and lessons from Shopify's scaling journey."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Shopify incident report
+    url: "https://shopify.engineering/shop-app-custom-caching-solution"
+    type: article
+  - title: Cache (computing) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: article
+  - title: Redis Pub/Sub documentation
+    url: "https://redis.io/docs/latest/develop/interact/pubsub/"
+    type: documentation
+  - title: Memcached - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: article
+  - title: Redis GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Caching patterns - AWS Database Caching Strategies Using Redis
+    url: "https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/caching-patterns.html"
+    type: documentation
+  - title: Publish–subscribe pattern - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern"
+    type: article
+  - title: Caching strategies - Amazon ElastiCache Documentation
+    url: "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+Shopify's Shop app home feed, used by tens of millions of users to track orders and deliveries, hit a scaling wall when serving the feed required aggregating orders and carrier tracking data, with 30% of the app's total database load coming from home feed requests alone [1]. After a six-week rollout with shadow validation, database load dropped by 15%, overall app latency fell by about 20%, GraphQL latency decreased by 20%, and CPU usage saw a double-digit reduction [1]. That kind of result does not come from adding more database replicas alone; it comes from making smart caching decisions. So what happens when the data behind that cache changes, and users start seeing yesterday's profile?
+
+---
+
+> ### Real-World Case — Shopify
+>
+> Shopify's Shop app home feed, used by tens of millions of users to track orders and deliveries, was becoming a major scaling bottleneck. Serving the feed required aggregating orders and carrier tracking data, and 30% of the app's total database load came from home feed requests alone.
+>
+> | | |
+> |---|---|
+> | **Challenge** | They needed to cache per-user home feed data without serving stale or incorrect data, while handling frequent concurrent updates (new orders, shipping updates, archives) that made simple read-through invalidation ineffective. |
+> | **Solution** | Shopify built a custom write-through cache on Memcached. Before each database write, they incremented a pending-writes counter and marked the cache invalid; after the write completed, they updated the cache and decremented the counter. A short-expiry key distinguished active writes from interrupted processes. They chose Memcached over Redis because they needed simple, low-overhead caching rather than Redis's more complex data structures and features. |
+> | **Outcome** | After a six-week rollout with shadow validation, database load dropped by 15%, overall app latency fell by about 20%, GraphQL latency decreased by 20%, and CPU usage saw a double-digit reduction. |
+> | **Lesson** | Write-through caching with explicit invalidation state can handle high-concurrency updates safely, but correctness requires handling race conditions and failed writers; choosing the simpler cache technology (Memcached) was sufficient when advanced Redis features weren't needed. |
+
+---
+
+## Hook — The Moment Fresh Data Goes Stale
+
+Picture a user updating their profile photo, hitting save, and then refreshing the page only to see the old image staring back. It feels like a small glitch, but at scale it erodes trust fast. Caching is one of the most effective ways to reduce database load and improve response times [2], yet it introduces a deceptively hard problem: knowing when cached data is no longer valid. Shopify's experience shows the upside of getting caching right [1], but the flip side is just as real. A cache that serves stale data can be worse than no cache at all. The question is not whether to cache, but how to invalidate safely when the source of truth changes.
+
+## Problem — When Fast Responses Become Wrong Responses
+
+The core challenge with user profile caching is balancing speed against correctness. Profiles are read-heavy: the same data is fetched repeatedly across sessions, devices, and services. Caching them cuts latency and shields the database from redundant queries [2]. However, profiles also change—names, avatars, preferences, and privacy settings get updated. If the cache is not invalidated properly, users see outdated information, or worse, sensitive data lingers after a change. This leads to a classic tension: aggressive caching improves performance, but weak invalidation creates consistency bugs. Teams often discover this the hard way when support tickets spike after a feature launch. The stakes grow with every additional service or server node, because invalidation must propagate across the entire system, not just one local cache.
+
+## Real-World Case — Shopify
+
+Shopify faced this exact scaling pressure with the Shop app home feed. Aggregating orders and carrier tracking data made feed requests expensive, and those requests accounted for 30% of the app's total database load [1]. The team needed a caching strategy that could handle massive read traffic without serving stale or inconsistent data. Their approach was deliberate: a six-week rollout with shadow validation to ensure correctness before fully relying on the new cache behavior [1]. The payoff was measurable—database load dropped by 15%, overall app latency fell by about 20%, GraphQL latency decreased by 20%, and CPU usage saw a double-digit reduction [1]. The lesson is clear: caching wins are enormous, but only when invalidation and validation are treated as first-class engineering concerns.
+
+## Deep Dive — Write-Through, TTLs, and the Redis vs Memcached Trade-off
+
+Building on Shopify's example, a practical strategy for user profiles is write-through caching with TTL-based expiration. On every profile update, the application deletes the old cache key and writes the fresh data to both the database and cache. This write-through pattern keeps the cache warm and reduces the window for stale reads [6]. Adding a TTL—typically 5 to 30 minutes for profiles—acts as a safety net in case an invalidation event is missed.
+
+The choice of cache engine shapes how invalidation works in distributed systems. Redis supports pub/sub messaging, which allows services to broadcast invalidation events across nodes [3]. It also offers persistence and rich data structures, making it suitable for complex invalidation patterns and durability requirements [7]. Memcached, by contrast, is simpler and often faster for pure key-value caching, but it lacks native pub/sub and persistence, so distributed invalidation requires manual coordination [5].
+
+| Dimension | Redis | Memcached |
+|---|---|---|
+| Distributed invalidation | Pub/Sub built-in [3] | Manual coordination required |
+| Persistence | Yes, optional durability | No |
+| Data structures | Rich (hashes, sets, streams) | Simple key-value |
+| Operational complexity | Higher, more features | Lower, simpler model |
+| Best fit | Complex invalidation, durability needs | Simple, high-throughput caching |
+
+For a profile service spanning multiple servers, Redis's pub/sub model often reduces invalidation complexity [3][7]. For a simpler, single-tier cache where raw speed is the priority, Memcached remains a solid choice [5].
+
+## Workflow — From Read Request to Safe Invalidation
+
+This leads to a concrete workflow that teams can implement. On reads, use the cache-aside pattern: check the cache first, return on hit, and on miss load from the database, then populate the cache with a TTL [6]. On writes, update the database, delete or overwrite the cache key, and publish an invalidation event so other nodes drop their stale copies. Monitoring cache hit rates, eviction counts, and latency percentiles closes the loop, revealing whether the TTL and invalidation strategy are actually working [8].
+
+```mermaid
+flowchart TD
+    A[Client requests profile] --> B{Cache hit?}
+    B -- Yes --> C[Return cached profile]
+    B -- No --> D[Read from database]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write to database]
+    G --> H[Delete/overwrite cache key]
+    H --> I[Publish invalidation event]
+    I --> J[Other nodes invalidate local state]
+    J --> K[Monitor hit rate and latency]
+```
+
+## Code Example — Write-Through Profile Cache with Redis Invalidation
+
+The workflow above becomes clearer in code. The example below uses Python and Redis to implement cache-aside reads and write-through updates with pub/sub invalidation. The key idea is simple: treat the database as the source of truth, keep the cache fresh on writes, and let TTL be the fallback safety net [6][8].
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+Caching user profiles is easy to start and surprisingly easy to get wrong. Shopify's results show that disciplined caching can deliver major latency and load improvements, but only with careful validation [1]. The practical takeaway is to choose an invalidation strategy before choosing a cache engine. Use write-through updates and TTLs as a baseline, then pick Redis when distributed invalidation and durability matter, or Memcached when simplicity and raw key-value speed are enough [3][5].
+
+⚠️ Watch Out: Deleting a cache key without coordinating across nodes can leave stale data on other servers. 🔥 Hot Take: A short TTL is not an invalidation strategy; it is a damage-limitation strategy. 🎯 Key Point: Measure cache hit rate, staleness incidents, and database load together—optimizing one without the others hides problems. If this feels overwhelming, you are not alone. Start with one service, one cache pattern, and one clear invalidation rule, then scale from there.
+
+---
+
+## Profile Cache Read and Invalidation Flow
+
+```mermaid
+flowchart TD
+    A[Client requests profile] --> B{Cache hit?}
+    B -- Yes --> C[Return cached profile]
+    B -- No --> D[Read from database]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write to database]
+    G --> H[Delete/overwrite cache key]
+    H --> I[Publish invalidation event]
+    I --> J[Other nodes invalidate local state]
+    J --> K[Monitor hit rate and latency]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+The journey from Shopify's scaling bottleneck to a reliable profile cache comes down to one principle: treat invalidation as part of the design, not an afterthought. Pick a pattern, define how updates propagate, and monitor whether the cache is helping or hiding bugs. Tomorrow, audit one cached endpoint: identify its invalidation path, add a TTL if missing, and measure hit rate versus staleness before changing anything else.
+
+---
+
+## References
+
+1. [Shopify incident report](https://shopify.engineering/shop-app-custom-caching-solution) — article
+2. [Cache (computing) - Wikipedia](https://en.wikipedia.org/wiki/Cache_(computing)) — article
+3. [Redis Pub/Sub documentation](https://redis.io/docs/latest/develop/interact/pubsub/) — documentation
+4. [Memcached - Wikipedia](https://en.wikipedia.org/wiki/Memcached) — article
+5. [Redis GitHub repository](https://github.com/redis/redis) — documentation
+6. [Caching patterns - AWS Database Caching Strategies Using Redis](https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/caching-patterns.html) — documentation
+7. [Publish–subscribe pattern - Wikipedia](https://en.wikipedia.org/wiki/Publish%E2%80%93subscribe_pattern) — article
+8. [Caching strategies - Amazon ElastiCache Documentation](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
