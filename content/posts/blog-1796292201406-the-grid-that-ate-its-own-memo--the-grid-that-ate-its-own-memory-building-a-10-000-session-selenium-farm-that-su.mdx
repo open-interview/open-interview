@@ -1,0 +1,227 @@
+---
+id: blog-1796292201406-the-grid-that-ate-its-own-memo
+title: "The Grid That Ate Its Own Memory: Building a 10,000-Session Selenium Farm That Survives Failure"
+slug: the-grid-that-ate-its-own-memory-building-a-10-000-session-selenium-farm-that-su
+date: "2026-12-03"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "A 10,000-session Selenium Grid needs more than pods: TTL-bound sessions, health checks, circuit breakers, and memory guardrails that keep flaky tests honest."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Wrike incident report
+    url: "https://habr.com/ru/companies/wrike/articles/539682/"
+    type: article
+  - title: Selenium (software)
+    url: "https://en.wikipedia.org/wiki/Selenium_(software)"
+    type: documentation
+  - title: Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: "Configure Liveness, Readiness and Startup Probes"
+    url: "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/"
+    type: documentation
+  - title: Specifying a Disruption Budget for your Application
+    url: "https://kubernetes.io/docs/tasks/run-application/configure-pdb/"
+    type: documentation
+  - title: Resource Management for Pods and Containers
+    url: "https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/"
+    type: documentation
+  - title: StatefulSets
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+  - title: Init Containers
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/init-containers/"
+    type: documentation
+  - title: Resource metrics pipeline
+    url: "https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/"
+    type: documentation
+  - title: Coordinated Leader Election
+    url: "https://kubernetes.io/docs/concepts/cluster-administration/coordinated-leader-election/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+Wrike's QA team had finally killed the test queue: a Selenium Grid on Google Kubernetes Engine was scaling with preemptible VMs, and the dashboard looked green [1]. Then the flakiness started. Nodes crashed, browser state lingered like uninvited houseguests, the hub buckled under its own session map, and timeouts arrived with no breadcrumbs. That is the moment a test farm stops being infrastructure and starts being a detective story.
+
+---
+
+> ### Real-World Case — Wrike
+>
+> Wrike was running Selenium Grid on Google Kubernetes Engine with preemptible VMs to execute a massive daily UI test suite. Despite eliminating test queues by scaling the farm, QA kept reporting flaky infrastructure: crashing nodes, stale browser state/memory leaks, an unscalable Selenium Hub that stored all session-to-node mappings, and unpredictable timeouts that were nearly impossible to debug.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Support 1,000+ concurrent browser sessions with stable, self-cleaning infrastructure and lower cost, without a centralized session store or a hub that becomes a single point of failure at high concurrency. |
+> | **Solution** | Instead of adding Redis, sidecars, and circuit breakers around Grid, Wrike deleted the hub and nodes entirely and built Callisto, a Kubernetes-native Grid replacement. Nginx routes session creation/deletion to a stateless service that spawns one browser+webdriver pod per session and destroys the pod on WebDriver.quit(); the pod name and IP are encoded into the session_id, so no session map is needed. They added Prometheus metrics, Selenoid UI, GKE autoscaling on spot/preemptible nodes, tuned ingress worker-shutdown-timeout from 10s to 120s to kill 499 errors, and retried tests hit by 504s when Google reclaimed VMs. |
+> | **Outcome** | Callisto now runs hundreds of thousands of Selenium tests per day in production. GKE spend dropped 30-40% at roughly the same test volume, and after upgrading GKE 1.12 to 1.14 pod creation stayed under 10 seconds with more than 2,000 tests running in parallel (it had taken up to 2 minutes with autoscaling). |
+> | **Lesson** | At extreme concurrency, the winning move was not a bigger, more fault-tolerant Grid - it was removing the stateful hub and long-lived nodes. One fresh pod per session gives free memory-leak cleanup and isolation, and embedding routing data in the session_id makes the control plane stateless, cheap, and trivially recoverable. |
+
+---
+
+## Hook — Green dashboards, red QA reports
+
+The deploy looked fine. Then the bug reports started arriving with screenshots of browsers that should not have existed. Wrike had scaled a Selenium Grid on GKE with preemptible VMs and a sprawling daily UI suite, yet QA still saw crashing nodes, stale sessions, and timeouts that refused to reproduce [1].
+
+Sound familiar? Teams have all been there, staring at a green cluster and a red test report, wondering which layer is lying.
+
+🔥 Hot take: a flaky grid is rarely short on CPUs. It is usually drowning in state nobody owns.
+
+## Problem — The hub remembers everything, and that is the problem
+
+Building on that false sense of safety, the classic hub-node pattern starts to creak. Selenium Grid routes tests through a central hub that tracks browser nodes and session mappings [2], and Kubernetes StatefulSets can give browser pods stable identities across availability zones [7]. At small scale, that is elegant. At 10,000 concurrent sessions, the hub becomes a library with one librarian and no closing time.
+
+Here is the arithmetic that turns a design review into a budget meeting:
+
+- 10,000 sessions ÷ 50 sessions per node = 200 browser nodes minimum
+- 200 nodes × 2GB RAM = 400GB baseline, plus a 30% buffer = 520GB cluster memory
+- 99.9% uptime allows only about 43 minutes of downtime per month
+- P99 session initiation under 2s means routing, auth, and node assignment cannot wander off to do laundry
+
+⚠️ Watch Out: treating preemptible nodes as free is the classic trap. Cheap VMs become expensive when every eviction creates orphaned browser processes and a retry storm.
+
+Consequently, the real question is not how fast nodes start. It is whether every session has an owner, a deadline, and a cleanup path.
+
+## Real-World Case — Wrike and Callisto
+
+That is exactly the trap Wrike hit. The team ran a massive daily UI suite on Selenium Grid in GKE using preemptible VMs. Scaling the farm removed the queue, but it amplified the messy parts: unstable nodes, stale browser state and memory leaks, a Selenium Hub that stored all session-to-node mappings, and unpredictable timeouts that were nearly impossible to debug [1].
+
+The twist is that adding capacity did not add confidence. The infrastructure looked bigger while trust in it got smaller, which is a特殊 kind of DevOps irony.
+
+Then the redesign changed the shape of the system. Callisto now runs hundreds of thousands of Selenium tests per day in production. GKE spend dropped 30-40% at roughly the same test volume, and after the upgrade from GKE 1.12 to 1.14, pod creation stayed under 10 seconds with more than 2,000 tests running in parallel; before that, autoscaling had taken up to 2 minutes [1].
+
+💡 Insight: the win did not come from buying more machines. It came from making sessions boring, bounded, and disposable.
+
+## Deep Dive — Capacity is easy; lifecycle is the boss fight
+
+The Wrike story exposes the real fault line: most grid designs optimize for starting sessions, while production pain comes from ending them. A session that never gets released holds memory, pollutes the next test, and turns a deterministic assertion into a coin flip.
+
+Many developers think memory leaks are a Java problem until they watch a browser profile folder grow for eight hours. Prevention needs layered guardrails:
+
+- Memory alerts at 80% usage, weekly rolling restarts, and garbage collection tuning
+- Resource requests and limits per pod, so one browser cannot eat the whole node [6]
+- Init containers that remove stale volumes before a node accepts work [8]
+- Metrics Server feeding CPU and memory into the autoscaling loop [9]
+
+This leads to a tradeoff worth making explicit:
+
+| Option | What it buys you | What it costs you |
+|---|---|---|
+| Bigger hub | Simple routing logic | Larger blast radius, harder failover |
+| External Redis session store | TTL expiry, shared state, fast recovery | Another dependency to monitor |
+| Aggressive autoscaling | Handles bursts | Flapping if queue metrics are noisy [3] |
+| Strict resource limits | Predictable memory | More OOM kills if limits are too tight |
+| Immediate eviction after 3 failed checks | Fewer poisoned nodes | False positives during GC pauses [4] |
+
+Specifically, health checks should be HTTP /status probes every 10 seconds, with removal after three consecutive failures [4]. A circuit breaker then isolates that node for a 30-second recovery window, giving it time to exhale instead of feeding it more work.
+
+Moreover, Pod Disruption Budgets keep at least 85% capacity during voluntary disruptions [5], and leader election prevents split-brain decisions when a network partition convinces two controllers that both are in charge [10]. Canary traffic splits catch bad browser images before all regions inherit the same bad Tuesday.
+
+🎯 Key Point: use this architecture when tests run in parallel across teams, when browser state leaks into assertions, or when the grid becomes a shared service rather than a laptop sidecar.
+
+## Workflow — The session's journey through a self-healing grid
+
+This leads to a control loop that treats every session as a guest with a checkout time. The Mermaid diagram below traces that path: a test arrives, the router assigns a node, Redis records the mapping with a TTL, metrics drive scaling, and sidecars clean up residue.
+
+Step by step, the flow works like this:
+
+1. A test runner hits the regional load balancer, which prefers the nearest healthy zone.
+2. The grid router selects a node using weighted round-robin based on capacity and response time.
+3. Redis stores the session-to-node mapping with a 15-minute TTL; heartbeats extend active sessions.
+4. Kubernetes probes call /status every 10 seconds; three failures remove the node from rotation [4].
+5. The circuit breaker opens for 30 seconds, while Prometheus memory trends feed the HPA [3].
+6. On completion or expiry, the sidecar deletes stale volumes and scans Redis keys every 5 minutes [8].
+7. Rolling updates and canary splits introduce new node images without turning the whole farm into a science experiment.
+
+⚠️ Watch Out: scaling on queue depth alone can chase a spike that already passed. Pair it with memory and session duration metrics, and use stabilization windows so the autoscaler does not flap like a leaf in a hurricane.
+
+## Code Example — A session broker with TTLs and a circuit breaker
+
+To make that lifecycle concrete, the runnable Python snippet below acts as the glue between the router and the grid. It is deliberately small, but it uses the same production pattern as the architecture above: TTL-backed ownership, heartbeat renewal, failure counting, and periodic reaping.
+
+Here is what each part does:
+
+- `acquire()` filters nodes with fewer than three failures, stores a TTL-bound mapping in Redis, and increments a load counter.
+- `heartbeat()` refreshes the TTL only while the test is genuinely alive.
+- `release()` deletes the key, updates the failure score, and opens a 30-second breaker on the third strike.
+- `reap()` scans for orphaned keys and removes them, which is what a sidecar would run every five minutes.
+- `main()` shows the whole path with two 50-session nodes, mirroring the 200-node math at smaller scale.
+
+The full implementation is in the `codeExample` block below. Copy it into `session_broker.py`, install `redis>=4.2`, point it at a reachable Redis instance, and run `python session_broker.py`.
+
+## Lessons Learned — Delete more, worry less
+
+After following one session through routing, storage, health checks, scaling, and cleanup, the lesson is almost annoyingly simple: reliability lives in the end state. Wrike's 30-40% GKE saving and sub-10-second pod creation did not come from worshipping the autoscaler; they came from removing stale state and making failures predictable [1].
+
+Battle scars worth carving into the team wiki:
+
+- Assuming the hub is harmless until it owns 10,000 mappings.
+- Scaling nodes before defining session expiry, then debugging ghosts for a week.
+- Using CPU alone for autoscaling while memory leaks quietly accumulate.
+- Letting a failing node back into rotation immediately after one lucky probe.
+- Skipping Pod Disruption Budgets, then discovering maintenance can evict 40% of the farm.
+- Treating preemptible VMs as a pricing trick instead of a failure mode.
+
+💡 Insight: zero memory leaks is not a miracle; it is a budget. TTLs, probes, breaker cooldowns, and weekly rolling restarts are how that budget gets paid.
+
+So what changes tomorrow? Put an expiry on every session mapping, alert at 80% memory, add a three-strike breaker, and measure session duration alongside queue depth. If this feels overwhelming, start with one thing: make releasing a session as deliberate as acquiring it.
+
+---
+
+## Grid Session Lifecycle
+
+```mermaid
+flowchart LR
+  T[Test runner] --> LB[Regional load balancer]
+  LB --> G[Grid router]
+  G --> R[(Redis session store<br/>TTL 15m)]
+  G --> N1[Browser node AZ-a<br/>2GB / 1 CPU]
+  G --> N2[Browser node AZ-b<br/>2GB / 1 CPU]
+  N1 --> P[Prometheus + Grafana]
+  N2 --> P
+  P --> H[HPA: queue depth + memory]
+  H --> N1
+  H --> N2
+  G --> CB[Circuit breaker<br/>3 failures / 30s]
+  CB --> N1
+  CB --> N2
+  R --> C[Sidecar cleanup every 5m]
+  C --> R
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+The journey began with Wrike's green dashboard and QA's red reports, and it ends with a simple discipline: bound every session and make failure boring [1]. A 10,000-session grid needs 200 nodes, 520GB of memory, health checks every 10 seconds, three-strike isolation, TTL-backed session storage, and cleanup sidecars; but the real upgrade is mental. Stop asking how many browsers can run. Start asking what happens when one forgets to leave. That is the insight worth sharing with the team tomorrow.
+
+---
+
+## References
+
+1. [Wrike incident report](https://habr.com/ru/companies/wrike/articles/539682/) — article
+2. [Selenium (software)](https://en.wikipedia.org/wiki/Selenium_(software)) — documentation
+3. [Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+4. [Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) — documentation
+5. [Specifying a Disruption Budget for your Application](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) — documentation
+6. [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) — documentation
+7. [StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+8. [Init Containers](https://kubernetes.io/docs/concepts/workloads/pods/init-containers/) — documentation
+9. [Resource metrics pipeline](https://kubernetes.io/docs/tasks/debug/debug-cluster/resource-metrics-pipeline/) — documentation
+10. [Coordinated Leader Election](https://kubernetes.io/docs/concepts/cluster-administration/coordinated-leader-election/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

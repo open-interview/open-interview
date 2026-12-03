@@ -1,0 +1,295 @@
+---
+id: blog-1796292339554-the-cache-that-rewrote-history
+title: "The Cache That Rewrote History: Twitter's Two-Year Bill for a Stale Profile"
+slug: the-cache-that-rewrote-history-twitter-s-two-year-bill-for-a-stale-profile
+date: "2026-12-03"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Twitter's cache bug silently reverted user profiles for months. Learn cache invalidation, write-through patterns, and the real Redis vs Memcached trade-offs."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Twitter incident report
+    url: "https://danluu.com/cache-incidents/"
+    type: article
+  - title: Redis - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Memcached - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Cache (computing) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: documentation
+  - title: redis/redis - GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: memcached/memcached - GitHub repository
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: HTTP caching - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    type: documentation
+  - title: "RFC 7234: Hypertext Transfer Protocol (HTTP/1.1): Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc7234"
+    type: documentation
+  - title: twitter/twemcache - GitHub repository
+    url: "https://github.com/twitter/twemcache"
+    type: documentation
+  - title: Python random module documentation
+    url: "https://docs.python.org/3/library/random.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+Picture a user changing a username, watching the change stick, then watching it quietly undo itself weeks later. That happened at Twitter, where a sharded Memcached fork called Twemcache let the same profile live in up to six places at once, and stale copies kept overwriting the database [1]. The incident was a SEV-0 that burned roughly two months of active debugging, and the architectural fix took about two years [1]. Cache invalidation sounds like a small implementation detail until a small implementation detail starts rewriting history.
+
+---
+
+> ### Real-World Case — Twitter
+>
+> Twitter's Rails app cached user profiles (username, screen name, password) in a sharded Memcached fork (Twemcache). When transient network errors caused individual clients to 'eject' a cache host, each client independently rerouted keys to different shards, leaving the same user cached in up to six places at once. As a result, profile updates were written to one copy while stale copies on other shards were read back and overwrote the database, silently reverting users' changes for months.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Achieve correct cache invalidation across independently-routing cache clients so that a user's profile update could not be undone by stale cache entries living on multiple shards, without taking down the site during heavy traffic. |
+> | **Solution** | Twitter added instrumentation to detect cache/DB divergence, stopped writing stale cached user objects back to the database, increased retries before ejecting a host, and set IRQ affinity to spread packet processing across CPU cores. They traced periodic packet drops to a BMC firmware health check firing every 20 hours and 40 minutes, staggered reboots, and emergency-qualified a BIOS/BMC fix. Ultimately they rebuilt the cache architecture to tolerate partitions without creating inconsistent duplicate keys. |
+> | **Outcome** | The SEV-0 lasted roughly two months of active debugging (with reversion risk for years afterward); at peak, ~0.2% of users were out of sync with the database and most of 150 popular users checked were cached in multiple shards. An early mitigation rollout took the whole site down, and the full architectural fix took about two years. |
+> | **Lesson** | Cache invalidation is not just an application-level pattern—it depends on low-level systems behavior. Client-side host ejection with independent routing creates split-brain cache copies; prefer idempotent deletes over sets, measure divergence explicitly, and expect firmware/kernel anomalies to break your consistency assumptions. |
+
+---
+
+## Hook — The deploy looked fine. Then profiles started time-traveling.
+
+The deploy looked fine. No 500s, no latency spike, no broken dashboards — just users reporting that their profile changes had vanished. Picture this: a username gets updated, the write succeeds, and then an old cached copy casually strolls back in and restores the previous value [1]. Sound familiar? Many developers discover caching the cheerful way — hit rates climb, databases breathe easier — and then meet the less cheerful way: a stale copy that refuses to die.
+
+Here is the thing though: nothing in that failure looked like a cache bug at first. It looked like flaky writes, or a race in the application, or perhaps a user who forgot to save. Meanwhile, at peak, roughly 0.2% of Twitter's users were out of sync with the database, and most of 150 popular profiles checked were cached on multiple shards [1]. Those are not edge-case numbers. That is a production incident wearing a very convincing disguise.
+
+The stakes are deceptively simple: cache something valuable, and every reader must agree on what 'current' means. What happens when the servers disagree about which shard is authoritative?
+
+## Problem — The cache is a convenient lie, until it isn't
+
+Building on that mystery, the core problem is not storing data in a cache. Caching is easy; changing your mind about cached data is where careers get interesting. A cache is a deliberately stale copy of reality, kept close to the application because close is fast. The moment a user updates a profile, that convenient lie has to be corrected everywhere it was told [4].
+
+There is a well-worn joke that only two things are hard in computer science: cache invalidation and naming things. The joke survives because invalidation fails in ways that look nothing like bugs. A write succeeds, the cache still serves the old value, and a retry accidentally resurrects it again. HTTP has spent decades formalizing this with freshness and validators, and even there the rules are elaborate enough to fill RFC 7234 [8].
+
+Three failure modes show up repeatedly:
+
+- **Stale reads:** a reader hits the old copy after the database changed. The user sees a profile from last week and assumes the app ignored the save.
+- **Lost updates:** a stale copy is written back to the database, silently undoing a newer change. This is the dangerous one — Twitter's incident made this the headline, not merely an annoyance [1].
+- **Disagreement about ownership:** two application clients hash the same key to different cache nodes, so a delete lands on one copy while several others keep serving old data [9].
+
+⚠️ **Watch Out:** deleting the cache key after a write feels safe, but a concurrent reader can repopulate the old value between the delete and the next write. Ordering, not intention, decides the winner.
+
+So when does this show up in practice? Anywhere a profile, permission set, feature flag, or pricing record is cached, especially when more than one application server can write it. Single-writer systems mostly get away with naive invalidation; multi-writer systems eventually meet the two-month debugging session.
+
+💡 **Insight:** the database is the source of truth only if every path actually treats it that way. A cache that writes back into the database is no longer a cache — it is a second database with worse tooling.
+
+Which raises a sharper question: what does 'delete the key' even mean when clients cannot agree on where the key lives?
+
+## Real-World Case — Twitter
+
+This leads directly to Twitter's story, which is the clearest example of a cache doing exactly what it was told and still causing chaos. Twitter's Rails application cached user profiles — username, screen name, and password — in a sharded fork of Memcached called Twemcache [1][9]. The design was reasonable: spread hot keys across shards, keep profile reads fast, keep the database happy.
+
+Then transient network errors triggered a client-side defense mechanism. Individual clients 'ejected' a cache host they considered unhealthy. Here is the plot twist: each client maintained its own view of the ring. Once clients disagreed, the same user key was rerouted to different shards by different clients, leaving one profile cached in up to six places simultaneously [1].
+
+Consequently, an update was written to one copy, while readers on other shards fetched stale copies and wrote them back into the database. Profile changes reverted silently, for months. The SEV-0 consumed roughly two months of active debugging, with reversion risk lingering for years afterward; an early mitigation rollout took the whole site down, and the full architectural fix took about two years [1].
+
+🔥 **Hot Take:** the invalidation code was probably 'correct.' It deleted the key it believed was right. The bug was that 'the key' was not one place — it was six, and every client had a different map.
+
+At peak, about 0.2% of users were out of sync with the database, and most of 150 popular users checked were cached across multiple shards [1]. Those numbers sound small until remembering that popular accounts are read by everyone. A tiny percentage of inconsistent rows can produce a very loud incident.
+
+If this feels overwhelming, that reaction is healthy. The useful lesson is not 'caching is dangerous.' It is that cache topology is application logic, and topology changes need a version of their own.
+
+## Deep Dive — Write-through, delete-on-update, and the Redis versus Memcached reality check
+
+However, understanding the failure is only half the journey. The fix starts with a write path that makes a clear promise: the database commits first, the cache is corrected second, and readers never get a half-finished answer. Write-through means the same update writes to both stores; delete-on-update removes the old value rather than mutating it in place, because deleting avoids publishing a partially built object [4].
+
+TTL-based expiration acts as the safety net, not the strategy. For user profiles, a 5-30 minute TTL is a sensible window: long enough to absorb traffic spikes, short enough that a missed invalidation heals itself. Add jitter so a wall of keys does not expire in the same second; RFC 7234 makes the same point about freshness lifetimes in the HTTP world, where stampedes are equally unwelcome [8].
+
+**When does each pattern actually earn its keep?**
+
+- Write-through: profile edits, permission changes, anything with low write volume and high read volume.
+- Cache-aside on reads: the common default — read from cache, fall back to database, repopulate. MDN's caching guidance describes the same shape for web resources [7].
+- Pub/sub invalidation: fleets of application servers that each hold local copies and need a nudge.
+- Short TTL only: data that tolerates staleness, like view counters or trending lists.
+
+Now for the comparison teams always want, with the tradeoffs that actually matter:
+
+| Dimension | Redis | Memcached |
+|---|---|---|
+| Invalidation across nodes | Built-in pub/sub fan-out [2] | Manual coordination between clients [3] |
+| Persistence | Optional snapshots and append-only logs [2] | None; restart starts empty [3] |
+| Data structures | Strings, hashes, lists, sets, sorted sets [5] | Simple key-value strings [6] |
+| Memory overhead | Richer structures cost more per key | Leaner for pure string caching [3] |
+| Scaling model | Cluster and replication features [5] | Simple horizontal sharding by clients [6] |
+| Best fit | Complex invalidation and durability needs | Speed and simplicity for throwaway data |
+
+🎯 **Key Point:** pub/sub is a notification, not a consistency guarantee. Redis can drop a message for a subscriber that was disconnected, so every update still needs a durable fallback — the TTL and the delete-on-write. Treating pub/sub as a transaction log is how a 'distributed invalidation' feature becomes a distributed outage.
+
+⚠️ **Watch Out:** a single shared cache key plus client-side sharding is the exact combination that turned Twitter's ejection logic into six copies of one profile [1]. Either move sharding into the cache cluster, or put a generation marker in every key so an old ring cannot read old data.
+
+The real decision is rarely 'which cache is faster.' Redis and Memcached both serve cached strings in the low millisecond range; Memcached's simplicity and lower overhead win for pure caching, while Redis wins when invalidation and durability matter [2][3]. Which one is safer depends less on benchmarks and more on whether a stale copy can overwrite the truth.
+
+## Workflow — A write path that survives a bad shard map
+
+Consequently, the workflow needs to assume the shard map will eventually be wrong. The diagram titled 'Cache Invalidation Flow and Failure Mode' tells the whole story: the intended read-write path corrects the cache atomically, while the darker branch shows the Twitter-style failure where divergent routing lets a stale copy walk back into the database [1].
+
+Here is the sequence, step by step:
+
+1. **Stamp every key with an epoch.** Bump the epoch through configuration whenever the hash ring changes; old keys stay in memory but become unreachable, which avoids a fleet-wide flush.
+2. **Read with cache-aside.** Check the cache, fall back to the database on a miss, and repopulate with a TTL plus jitter (for example, 900 seconds plus 0-60 seconds) [7][8].
+3. **Write to the database first.** Use a compare-and-swap on a version number so a stale writer fails loudly instead of silently reverting data.
+4. **Invalidate atomically.** Delete and re-set the key inside one Lua script so a reader can never observe a half-built profile.
+5. **Publish a best-effort event.** Redis pub/sub fans the invalidation out to every app server; each subscriber evicts its local copy, and the TTL remains the backstop [2].
+6. **Watch the metrics.** With 12 app servers, one missed invalidation can leave 12 stale local copies, so alert on hit-rate shifts and any write-back from cache to database.
+
+🔥 **Hot Take:** a cache flush is not an invalidation strategy. It is a load test with extra steps.
+
+The diagram makes the crucial difference visible: 'client B thinks shard 6' is not an infrastructure detail. It is a correctness branch. Once topology can fork, versioned keys are the seatbelt. But how does that actually look in code without becoming a 300-line framework?
+
+## Code Example — Versioned keys, atomic writes, and a TTL that heals mistakes
+
+With the workflow settled, the implementation below solves the concrete problem from earlier: a profile update must never leave an old copy readable, and a topology change must not resurrect one. The complete version lives in the code example field; the essential shape is this:
+
+```python
+import json
+import logging
+import os
+import random
+
+import redis
+
+log = logging.getLogger('profile-cache')
+
+# Bump this when the shard map changes; old keys become unreachable.
+CACHE_EPOCH = os.getenv('CACHE_EPOCH', '7')
+CACHE = redis.Redis(host='cache.internal', port=6379, decode_responses=True)
+
+BASE_TTL = 900  # 15 minutes, inside the 5-30 minute profile window
+JITTER = 60
+CHANNEL = 'profile:invalidate'
+
+WRITE_THROUGH = '''
+redis.call('DEL', KEYS[1])
+redis.call('SETEX', KEYS[1], ARGV[1], ARGV[2])
+return 1
+'''
+
+def cache_key(user_id):
+    return f'profile:e{CACHE_EPOCH}:u{user_id}'
+
+def ttl():
+    return BASE_TTL + random.randint(0, JITTER)
+
+def get_profile(db, user_id):
+    raw = CACHE.get(cache_key(user_id))
+    if raw:
+        return json.loads(raw)
+    profile = db.fetch_profile(user_id)
+    CACHE.setex(cache_key(user_id), ttl(), json.dumps(profile))
+    return profile
+
+def update_profile(db, user_id, changes):
+    profile = get_profile(db, user_id)
+    updated = {**profile, **changes, 'version': profile['version'] + 1}
+    db.compare_and_swap(user_id, updated, expected_version=profile['version'])
+    CACHE.eval(WRITE_THROUGH, 1, cache_key(user_id), ttl(), json.dumps(updated))
+    CACHE.publish(CHANNEL, json.dumps({'user_id': user_id, 'version': updated['version']}))
+    return updated
+
+def invalidation_worker():
+    listener = CACHE.pubsub()
+    listener.subscribe(CHANNEL)
+    for msg in listener.listen():
+        if msg['type'] != 'message':
+            continue
+        event = json.loads(msg['data'])
+        CACHE.delete(cache_key(event['user_id']))
+```
+
+Line by line, the logic works like this. `CACHE_EPOCH` turns a shard-map change into a key-namespace change, so stale copies written under the old epoch simply cannot be read. `cache_key` puts that epoch in every key, and `ttl` adds 0-60 seconds of jitter to prevent synchronized expiry storms [8]. `get_profile` is classic cache-aside with the database as the source of truth [7]. `update_profile` increments a version and uses `compare_and_swap`, so a reader that cached an older profile cannot overwrite a newer one. The Lua script performs `DEL` and `SETEX` atomically, which closes the window where a concurrent reader could repopulate the old value. Finally, `publish` is deliberately best-effort: the subscriber worker speeds up convergence, but TTL and the atomic write are what guarantee correctness [2].
+
+⚠️ **Watch Out:** pub/sub listeners need their own Redis connection. Reusing the command connection inside `listen()` breaks the client and turns a subtle invalidation delay into an obvious outage.
+
+## Lessons Learned — The two-year bill for a one-line assumption
+
+Building on the code, the final lesson is that most cache bugs are assumption bugs wearing a syntax costume. Twitter's team did not forget to invalidate; they assumed every client agreed on the key's location [1]. That single assumption produced a SEV-0, a site-wide outage during mitigation, and roughly two years of architectural repair [1].
+
+**Battle scars worth avoiding:**
+
+- Treating pub/sub as a guarantee instead of a hint [2].
+- Updating cache values in place instead of deleting them, which exposes partial objects.
+- Using identical TTLs across a hot key set, which creates synchronized expiry storms [8].
+- Letting a cache write back into the database without a version check.
+- Skipping a generation marker when the shard map changes [9].
+- Assuming a low percentage of inconsistent rows is harmless; 0.2% of users is still a SEV-0 at scale [1].
+
+💡 **Insight:** the cheapest fix for a stale-copy incident is usually a version in the key. Old data stays in memory, but no reader can reach it — which is functionally the same as deleting it, without the drama.
+
+🎯 **Key Point:** measure cache hit rate, invalidation latency, and any write-back path. A sudden change in hit rate after a topology change is a smoke alarm, not a metric wobble.
+
+So what changes tomorrow? Add an epoch or version to cache keys, make writes compare-and-swap on a version, delete-and-write atomically, treat pub/sub as best-effort, and keep TTLs short enough to forgive the rest. Then write a test that simulates two clients with different shard maps — because that is the scenario the happy path never covers.
+
+The one-line insight to take to the team: a cache is only as consistent as the map that tells clients where the truth lives. If that map can disagree, your invalidation cannot be correct.
+
+---
+
+## Cache Invalidation Flow and Failure Mode
+
+```mermaid
+flowchart TD
+    A["Profile update request"] --> B["Database compare-and-swap on version"]
+    B --> C["Atomic DEL + SETEX on versioned key"]
+    C --> D["Publish invalidation event"]
+    D --> E["Redis pub/sub fan-out"]
+    E --> F["App server 1 evicts copy"]
+    E --> G["App server N evicts copy"]
+    H["Profile read request"] --> I{"Cache hit?"}
+    I -->|Yes| J["Return cached profile"]
+    I -->|No| K["Load from database"]
+    K --> L["Populate with TTL jitter"]
+    M["Shard map changes"] --> N["Client A routes key to shard 1"]
+    M --> O["Client B routes key to shard 6"]
+    N --> P["Stale copy survives on other shards"]
+    O --> P
+    P --> Q["Stale read writes back to database"]
+    Q --> R["Profile change silently reverted"]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+The story started with a username that changed and then quietly changed back. It ends with a practical rule: never let a cached copy hold more authority than the database, and never assume two clients share the same map. Write-through with delete-on-update, a 5-30 minute TTL with jitter, versioned keys, and a best-effort Redis pub/sub nudge cover most profile services [2][7]. For throwaway data with no invalidation complexity, Memcached's lean design is still a perfectly good answer [3][6]. The next time a profile update 'doesn't stick,' check the shard map before blaming the database — the culprit may be six cached copies all insisting they are the truth [1].
+
+---
+
+## References
+
+1. [Twitter incident report](https://danluu.com/cache-incidents/) — article
+2. [Redis - Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+3. [Memcached - Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+4. [Cache (computing) - Wikipedia](https://en.wikipedia.org/wiki/Cache_(computing)) — documentation
+5. [redis/redis - GitHub repository](https://github.com/redis/redis) — documentation
+6. [memcached/memcached - GitHub repository](https://github.com/memcached/memcached) — documentation
+7. [HTTP caching - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — documentation
+8. [RFC 7234: Hypertext Transfer Protocol (HTTP/1.1): Caching](https://datatracker.ietf.org/doc/html/rfc7234) — documentation
+9. [twitter/twemcache - GitHub repository](https://github.com/twitter/twemcache) — documentation
+10. [Python random module documentation](https://docs.python.org/3/library/random.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

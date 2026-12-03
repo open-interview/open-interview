@@ -1,0 +1,222 @@
+---
+id: blog-1796291766922-10-000-apps-one-stalled-queue-
+title: "10,000 Apps, One Stalled Queue: What AWS Really Learned About Argo CD Sync"
+slug: 10-000-apps-one-stalled-queue-what-aws-really-learned-about-argo-cd-sync
+date: "2026-12-03"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["argocd", "flux", "declarative"]
+description: "AWS scaled Argo CD to 10,000 apps across 97 EKS clusters. Learn declarative GitOps, auto-sync, self-healing, and the tuning that cut sync to 8 minutes."
+question: "You're setting up GitOps for a microservices deployment. How would you configure ArgoCD to automatically sync changes from your Git repository to Kubernetes, and what's the difference between declarative and imperative approaches in this context?"
+sources:
+  - title: Amazon (AWS) incident report
+    url: "https://aws.amazon.com/blogs/opensource/argo-cd-application-controller-scalability-testing-on-amazon-eks/"
+    type: article
+  - title: Argo CD source repository
+    url: "https://github.com/argoproj/argo-cd"
+    type: documentation
+  - title: "Kubernetes: Managing Objects Declaratively and Imperatively"
+    url: "https://kubernetes.io/docs/concepts/overview/working-with-objects/object-management/"
+    type: documentation
+  - title: "Kubernetes: Kustomization"
+    url: "https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/"
+    type: documentation
+  - title: Helm source repository
+    url: "https://github.com/helm/helm"
+    type: documentation
+  - title: Flux CD source repository
+    url: "https://github.com/fluxcd/flux2"
+    type: documentation
+  - title: Amazon EKS documentation
+    url: "https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html"
+    type: documentation
+  - title: GitOps overview
+    url: "https://en.wikipedia.org/wiki/GitOps"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | argocd, flux, declarative |
+
+Ten thousand applications, one stalled reconciliation queue, and a Git commit that took 53 minutes to become a deployment — that is the scene AWS engineers walked into while testing Argo CD on Amazon EKS [1]. Teams kept asking how many apps and clusters a single controller could actually manage, so the answer came from a controlled benchmark instead of a guess. The surprising part? Adding processors barely helped, while sharding cut sync time to 8 minutes 30 seconds. Follow that thread and the everyday question behind it becomes unavoidable: auto-sync takes five lines of YAML, but what really happens when Git and your cluster disagree?
+
+---
+
+> ### Real-World Case — Amazon (AWS)
+>
+> AWS engineers were repeatedly asked how many applications and clusters a single Argo CD deployment could actually manage, so they built a controlled benchmark on Amazon EKS. They deployed 10,000 Argo CD Applications (2 KB ConfigMaps sourced from one GitHub repo) across 1, 10, and eventually 97 remote clusters, then measured how fast a Git commit propagated under the default 3-minute reconciliation timeout.
+>
+> | | |
+> |---|---|
+> | **Challenge** | With auto-sync enabled, the application controller had to reconcile desired state from Git against live cluster state for every Application. At 10,000 Applications the default 3-minute reconciliation window could not be met: the workqueue never drained, and a single Git change left apps OutOfSync for roughly 53 minutes instead of minutes. |
+> | **Solution** | They ran six experiments tuning the specific Argo CD knobs that govern auto-sync and reconciliation: timeout.reconciliation in the argocd-cm ConfigMap, status/operation processors in argocd-cmd-params-cm, Kubernetes client QPS and burst via ARGOCD_K8S_CLIENT_QPS/BURST, multiple application clusters, and application-controller sharding with ARGOCD_CONTROLLER_REPLICAS=10. They co-founded the Argo SIG Scalability group with Akuity, Intuit, and Red Hat to turn these findings into upstream improvements. |
+> | **Outcome** | Baseline sync of 10,000 apps took 53 minutes and the reconciliation queue stayed pinned at 10,000 items with the default 3-minute timeout; raising timeout.reconciliation to 360s finally let the queue clear. Increasing status/operation processors from 25/50 to 100/200 barely moved sync time (about 41 minutes), but raising client QPS/burst to 100/200 cut it to 17 minutes and 200/400 to 11 minutes. Ten controller shards slashed sync from 43 minutes to 8 minutes 30 seconds while keeping the 3-minute interval, and the same ~8-minute result held even with 97 clusters. The team also discovered automatic sharding by cluster hash leaves shards unevenly loaded. |
+> | **Lesson** | A 3-minute reconciliation setting is a target, not a guarantee: if the controller cannot drain its queue within that window, continuous reconciliation degrades into a nearly hour-long lag. At scale the real levers are client-side API throttling and controller sharding, not the widely recommended processor counts, and shard balance must be monitored because auto-sharding is not uniform. |
+
+---
+
+## Hook — The Commit That Took 53 Minutes
+
+That EKS benchmark is not a niche scaling curiosity; it is a stress test of the promise every GitOps setup makes. Picture a developer merging a one-line image tag change, then waiting nearly an hour while 10,000 Applications sit in a queue that refuses to drain [1]. The stakes are not abstract: a hotfix that cannot reach production might as well not exist, and a queue pinned at 10,000 items is an expensive way to ignore a Git commit. Many teams assume the answer is more CPU and more processors. The benchmark says that assumption is wrong. 🔥 Hot take: the default settings are tuned for a demo, not for a platform team with thousands of apps. What actually moved the needle is a detail most tutorials skip entirely — and it changes how even a tiny Argo CD setup should be designed.
+
+## Problem — When the Cluster Forgets Who Is Boss
+
+Building on that tension, the daily failure is far less dramatic than 10,000 Applications: someone runs `kubectl edit`, the cluster changes, and Git stays blissfully unaware. Kubernetes supports both declarative object management and imperative commands [3], and mixing the two is where configuration drift is born. In an imperative workflow, intent lives in shell history and muscle memory, so rollbacks become archaeology. Declarative GitOps flips the relationship by making a Git repository the source of truth and letting a controller continuously reconcile live state against it [8]. Argo CD implements that loop with an Application custom resource that names a repository, a path, and a destination cluster [2].
+
+💡 Insight: drift is not a Kubernetes bug; it is what happens when two authors edit the same desired state. The pain point for a developer with roughly three years of experience is not writing that YAML — it is trusting the loop when it is slow, noisy, or quietly overridden. Use the declarative path whenever more than one person touches a cluster; keep imperative commands for genuine emergencies like a broken node. So what happens when the loop itself becomes the bottleneck?
+
+## Real-World Case — Amazon (AWS)
+
+The benchmark answered that question with numbers, and the first number was ugly. AWS deployed 10,000 Argo CD Applications, each backed by a 2 KB ConfigMap from a single GitHub repository, spread across 1, then 10, then 97 remote EKS clusters [1]. With the default `timeout.reconciliation` of 3 minutes, the baseline sync took 53 minutes and the reconciliation queue stayed pinned at 10,000 items — a controller politely re-queuing work faster than it could finish it.
+
+Here is the plot twist: throwing processors at the problem was almost theater. Raising status and operation processors from 25/50 to 100/200 only trimmed sync to about 41 minutes, but raising Kubernetes client QPS and burst to 100/200 cut it to 17 minutes, and 200/400 sliced it to 11 minutes [1]. Ten controller shards delivered the real magic: 43 minutes down to 8 minutes 30 seconds while keeping the 3-minute interval, and roughly the same 8-minute result held even with 97 clusters.
+
+The hidden catch is that automatic sharding by cluster hash leaves shards unevenly loaded, so 'let the controller decide' is not always the adult in the room [1]. Only raising the reconciliation timeout to 360 seconds finally let the queue clear. That is a humbling lesson in where GitOps performance actually lives: not in the YAML, but in queue mechanics and API server throughput.
+
+## Deep Dive — Reconciliation, Drift, and the Illusion of Control
+
+That AWS result makes more sense once the reconciliation loop stops feeling magical. Argo CD watches declared state in Git, renders it as plain manifests, Helm charts, or Kustomize overlays, compares it with live objects, and applies a diff on each sync [2][5]. Health checks decide whether the new state is genuinely ready, which is why an Application can be Synced and still be unhealthy. Self-healing closes the loop by reverting out-of-band edits, turning a manual `kubectl` tweak into a temporary illusion.
+
+Here is the real tradeoff, stripped of marketing gloss:
+
+| Option A — Declarative GitOps | Option B — Imperative kubectl |
+|---|---|
+| Desired state lives in Git; every change is a commit | Desired state lives in shell history and muscle memory |
+| Continuous reconciliation with self-heal and rollback | One-off mutation with no automatic enforcement |
+| Auditable reviews and reproducible environments | Fast, but drift accumulates across clusters |
+| Use for production, shared clusters, any team | Use for debugging, incident triage, node repairs |
+
+Kubernetes documents both styles explicitly [3], and Kustomize overlays keep environment differences honest instead of hiding them in copy-pasted files [4]. Flux CD solves the same reconciliation problem with a different control-plane design [6], so the concept matters more than the vendor. Many developers think 'declarative' means 'write YAML once'; actually it means 'agree on a single source of truth and let software defend it.' 🎯 Key point: Synced and Healthy are separate signals — treat them that way in alerts.
+
+**What you need to know:**
+- Auto-sync answers 'when should Git changes land?' — typically every 1–5 minutes.
+- Self-heal answers 'what happens when someone bypasses Git?' — the controller reverts it.
+- Pruning answers 'what happens when a manifest is deleted?' — orphaned objects are removed.
+- Health checks answer 'did the rollout really work?' — green is not always healthy.
+
+Use declarative for anything that outlives a terminal session; use imperative when a human needs to stop the bleeding at 2am, then write the change back to Git before the coffee gets cold.
+
+## Workflow — From Commit to Cluster, Without the Guesswork
+
+Now that the tradeoffs are clear, the workflow itself can be treated as a story with five scenes. The Mermaid diagram below, 'GitOps Sync Flow', traces the same path a commit takes on its way to an Amazon EKS cluster [7].
+
+1. **Declare:** manifests, Helm values, or Kustomize overlays land in Git; a pull request is the review gate.
+2. **Point:** an Application CRD names the repository, target revision, path, and destination [2].
+3. **Watch:** the controller polls on the configured interval; with 10,000 Applications, that interval and the queue behind it decide everything [1].
+4. **Reconcile:** the controller diffs desired against live, applies changes, prunes orphans, and writes status back.
+5. **Defend:** self-heal reverts manual edits; health checks confirm the rollout.
+
+⚠️ Watch out: Git is not 'a backup' in this flow — it is the only author of record. That is the entire point, and also the entire risk. If the controller cannot keep up, a beautiful source of truth is just a very well-documented wish.
+
+## Code Example — An Application That Heals Itself
+
+With the workflow mapped, implementation is mostly a matter of pointing Argo CD at the right place and telling it to defend that place. The snippet below is a production-shaped pattern: an Application with pruning, self-heal, and the timeout adjustment AWS needed for a 10,000-item queue [1].
+
+```bash
+# The repo is the source of truth; everything below is a pointer to it
+REPO_URL="https://github.com/acme/platform-manifests.git"
+
+cat <<EOF > argocd-application.yaml
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: checkout-service
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: ${REPO_URL}
+    targetRevision: HEAD
+    path: apps/checkout/overlays/prod   # Kustomize overlay keeps env diffs explicit
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: checkout-prod
+  syncPolicy:
+    automated:
+      prune: true       # delete objects removed from Git
+      selfHeal: true    # revert hand-edited objects
+    syncOptions:
+      - CreateNamespace=true
+EOF
+
+kubectl apply -n argocd -f argocd-application.yaml
+
+# The AWS benchmark found the default 3-minute timeout pinned a 10k queue [1]
+kubectl -n argocd patch cm argocd-cm --type merge \
+  -p '{"data":{"timeout.reconciliation":"360s"}}'
+
+# ConfigMap changes need a controller restart to take effect
+kubectl -n argocd rollout restart deploy/argocd-application-controller
+```
+
+Line by line: `REPO_URL` is the only place the repository is named; `targetRevision: HEAD` follows the default branch, though pinning a tag is safer for regulated teams. The `path` points at a Kustomize overlay so environment differences stay reviewable instead of drifting between folders [4]. `prune: true` removes objects deleted from Git, and `selfHeal: true` reverts hand-edited objects — that is the declarative/imperative boundary enforced automatically. `CreateNamespace=true` avoids a first-sync failure that trips up many beginners. The patch raises `timeout.reconciliation` to 360 seconds, the setting that finally cleared the AWS backlog [1]. The restart matters because ConfigMap changes do not magically reload themselves.
+
+🔥 Hot take: if a manual `kubectl edit` survives longer than one sync interval, auto-sync was never actually enabled.
+
+## Lessons Learned — Battle Scars Worth Keeping
+
+The AWS numbers make one thing painfully clear: GitOps does not remove operations work; it moves it into the controller's queue [1]. Battle scars from real clusters cluster around the same handful of mistakes.
+
+**Battle scars and how to avoid them:**
+- **Battle scar: auto-sync with no health gate.** A Synced Application can still serve 503s; pair status checks with rollout health.
+- **Battle scar: editing live objects 'just once.'** Self-heal is a seatbelt, not a license to drive through walls; commit the change instead.
+- **Battle scar: one giant Application per repository.** Split boundaries so one bad manifest does not poison every sync.
+- **Battle scar: copying the default 3-minute timeout everywhere.** Measure queue depth first; AWS only cleared its 10,000-item backlog at 360 seconds [1].
+- **Battle scar: assuming automatic sharding balances itself.** Cluster-hash sharding left shards unevenly loaded in the same benchmark [1].
+
+Pro tip: treat `timeout.reconciliation`, client QPS/burst, processor counts, and shard count as four separate dials, and change one at a time. Use declarative sync for production and shared environments [3]; keep imperative commands for emergencies, then reconcile them back into Git the same day.
+
+💡 Insight: if this feels overwhelming, teams have all been there — staring at a queue that refuses to drain while a commit sits in limbo. Start small: one Application, auto-sync on, self-heal on, health checks on. Then scale the controller, not the excuses.
+
+---
+
+## GitOps Sync Flow
+
+```mermaid
+flowchart TD
+    A[Developer merges manifest change] --> B[Argo CD polls Git repo]
+    B --> C{New revision or drift?}
+    C -->|New revision| D[Render desired state]
+    C -->|Manual kubectl edit| E[Mark as drifted]
+    E --> F[Self-heal reverts change]
+    F --> D
+    D --> G[Compare with live cluster]
+    G --> H[Apply diff, prune orphans]
+    H --> I[Health check]
+    I -->|Healthy| J[Status: Synced and Healthy]
+    I -->|Not healthy| K[Status: Degraded, retry]
+    K --> B
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're setting up GitOps for a microservices deployment. How would you configure ArgoCD to automatically sync changes from your Git repository to Kubernetes, and what's the difference between declarative and imperative approaches in this context?
+
+**A:** I'd configure ArgoCD by setting up a Git repository containing Kubernetes manifests or Helm charts, creating an Application CRD that points to the Git repository, enabling auto-sync with a health check interval of 3 minutes, and implementing self-healing to automatically revert any manual changes. The declarative approach involves defining the desired state in Git through YAML manifests, Helm charts, or Kustomize configurations, where ArgoCD continuously reconciles the actual state with the desired state. In contrast, the imperative approach uses kubectl commands to make direct changes to the cluster, bypassing the Git repository as the single source of truth.
+
+</details>
+
+## Conclusion
+
+The 53-minute commit and the 8-minute-30-second sharded sync are the same story told twice [1]: GitOps is only as strong as the reconciliation loop behind it. Configure the Application CRD, enable auto-sync, self-heal, pruning, and health checks — then measure the queue before assuming the defaults scale. Tomorrow, check one thing in your own cluster: how long does a commit take to become a Healthy application, and what is the controller queue doing while you wait? The line worth sharing with your team is simple: Git is the source of truth, but the controller is the messenger — and a slow messenger turns truth into theater.
+
+---
+
+## References
+
+1. [Amazon (AWS) incident report](https://aws.amazon.com/blogs/opensource/argo-cd-application-controller-scalability-testing-on-amazon-eks/) — article
+2. [Argo CD source repository](https://github.com/argoproj/argo-cd) — documentation
+3. [Kubernetes: Managing Objects Declaratively and Imperatively](https://kubernetes.io/docs/concepts/overview/working-with-objects/object-management/) — documentation
+4. [Kubernetes: Kustomization](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/) — documentation
+5. [Helm source repository](https://github.com/helm/helm) — documentation
+6. [Flux CD source repository](https://github.com/fluxcd/flux2) — documentation
+7. [Amazon EKS documentation](https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html) — documentation
+8. [GitOps overview](https://en.wikipedia.org/wiki/GitOps) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

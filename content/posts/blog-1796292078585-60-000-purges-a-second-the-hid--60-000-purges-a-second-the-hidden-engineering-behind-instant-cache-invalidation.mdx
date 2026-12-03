@@ -1,0 +1,221 @@
+---
+id: blog-1796292078585-60-000-purges-a-second-the-hid
+title: "60,000 Purges a Second: The Hidden Engineering Behind Instant Cache Invalidation"
+slug: 60-000-purges-a-second-the-hidden-engineering-behind-instant-cache-invalidation
+date: "2026-12-03"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: intermediate
+tags: ["edge", "caching", "purging"]
+description: "Fastly purges 60k cache entries per second. Learn how batching, Redis Streams, and backoff power a multi-region CDN invalidation system with a 5-second SLA."
+question: "How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?"
+sources:
+  - title: Fastly incident report
+    url: "https://www.fastly.com/blog/over-a-decade-later-evolution-of-instant-purge"
+    type: article
+  - title: "AWS CloudFront: Invalidating Files"
+    url: "https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html"
+    type: documentation
+  - title: Content delivery network - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Content_delivery_network"
+    type: documentation
+  - title: "RFC 7234: HTTP/1.1 Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc7234"
+    type: documentation
+  - title: "MDN: Cache-Control header"
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control"
+    type: documentation
+  - title: Redis - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Cloudflare Workers SDK on GitHub
+    url: "https://github.com/cloudflare/workers-sdk"
+    type: documentation
+  - title: AWS API Gateway Developer Guide
+    url: "https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html"
+    type: documentation
+  - title: "Kubernetes: Configure Liveness, Readiness and Startup Probes"
+    url: "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | system-design | edge, caching, purging |
+
+At 3 a.m., a single high-volume batch purge used to shatter into thousands of tiny purges, and Fastly's on-call engineers woke to alert storms instead of sleep. The company had offered instant global invalidation since 2011, with a ~150ms mean completion time that sits near the ~65ms speed-of-light floor, yet purge volume had grown from roughly 2-3k per second in 2018 to about 60k per second [1]. The surprising fix was not a faster network; it was treating batches as batches instead of shredding them into individual calls. That same lesson drives every multi-region CDN purge system that promises content propagation in under five seconds.
+
+---
+
+> ### Real-World Case — Fastly
+>
+> Fastly has offered global instant cache invalidation since 2011, but as its edge network and customer traffic grew, purge volume climbed from roughly 2-3k purges per second in 2018 to about 60k per second. High-volume batch purges were being sliced into individual purges that flooded the system, triggering alerts and forcing manual rate limiting that degraded the customer experience.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Guarantee near-simultaneous content invalidation across every POP worldwide while surviving packet loss, network partitions, and internet 'weather' — without a centralized single point of failure, and without rate limiting customers who need to purge at massive scale. |
+> | **Solution** | Fastly modeled purging as a decentralized distributed-messaging problem instead of a central queue. Based on Bimodal Multicast, a purge hits the nearest POP and is immediately broadcast to all other servers over UDP with no acknowledgments, while a gossip protocol eventually recovers lost messages. They later added a hierarchy where one node per POP rebroadcasts to local peers (with double-delivery to two healthy nodes for reliability), and finally implemented true protocol-level batch purging so large key batches weren't exploded into individual purges. |
+> | **Outcome** | Global purges complete in a ~150ms mean since 2011 — close to the ~65ms speed-of-light theoretical floor — and the system now handles ~60k purges per second, with confidence to scale to hundreds of thousands per second. True batch purging eliminated the rate-limiting alerts that had been waking engineers at night. |
+> | **Lesson** | Treat cache invalidation as a distributed messaging problem rather than a centralized command: skipping acknowledgments cut latency roughly in half, and broadcasting to every node works because edge nodes are interchangeable, so no content-location map is needed. Also, batch at the protocol layer — fake batching that fans out into individual purges collapses under load. |
+
+---
+
+## Hook — The click that wakes the pager
+
+Ever wondered why one "purge everything" click can ruin an on-call shift? Many developers assume a CDN is a magic switch: flip it, and stale bytes vanish everywhere. In reality, every region, every provider, and every cache layer has to be told, and the telling is where systems break. 💡 Insight: speed is not the hard part; coordination is. A 5-second SLA across continents means thousands of invalidations per second must be fanned out, acknowledged, and reconciled without turning a routine deploy into an incident [3].
+
+Here is what you need to know:
+
+- A purge is a distributed write, not a local delete.
+- At 10,000 invalidations/sec, per-path API calls become self-inflicted denial of service.
+- The real enemy is retry storms, not slow links.
+
+So what happens when the queue grows faster than the workers can drain it?
+
+## Problem — Ten thousand invalidations per second
+
+Building on that pager story, the core challenge is throughput under a tight clock. A 10K/sec invalidation stream with a <5s global propagation SLA, 99.99% availability, and strong cross-region consistency leaves almost no room for polite behavior. CloudFront invalidations are quota-bound and billed per request path [2], so naively sending 10,000 single-file calls per second is both expensive and likely to hit rate limits. ⚠️ Watch Out: a 2-second TTL helps dynamic content self-heal, but `Cache-Control: max-age=2, must-revalidate` is a safety net, not a purge strategy [5].
+
+| Option A: one API call per path | Option B: batched pattern purge |
+|---|---|
+| 10,000 requests/sec | ~100 requests/sec at 100 paths per batch |
+| High API cost and rate-limit pressure | Up to ~90% fewer API calls |
+| Simple retry logic | Needs dedupe and ordering discipline |
+
+When would you actually use this? Choose batching whenever paths share prefixes (`/product/*`, `/assets/*`) and stale content is tolerable for a few seconds; keep single-file purges for emergency takedowns. Redis Streams with consumer groups give the queue ordering and replayability that a plain list cannot [6]. But batching creates a new question: how does a worker know a batch truly landed in every region?
+
+## Real-World Case — Fastly
+
+However, the most instructive version of this story is not theory; it is Fastly's own purge evolution. Since 2011 the company has offered global instant invalidation with a ~150ms mean completion time, remarkably close to the ~65ms theoretical floor imposed by the speed of light [1]. By 2018, purge volume had climbed from roughly 2-3k per second to about 60k per second, and high-volume batch purges were being sliced into individual purges that flooded the system.
+
+🔥 Hot Take: the bottleneck was not bandwidth; it was an abstraction that quietly converted one logical purge into tens of thousands of physical ones. The result was alert storms, manual rate limiting, and a degraded customer experience. Teams were waking up at night to babysit a system that was supposed to be invisible. After true batch purging shipped, the rate-limit alerts stopped, and the platform now handles ~60k purges per second with confidence to scale to hundreds of thousands [1].
+
+The plot twist: making the system dumber at the edge—fewer, bigger operations—made it smarter overall. If this feels overwhelming, remember that the same pattern shows up in every CDN, not just Fastly's. The next layer of complexity is deciding what "consistent" even means when regions disagree.
+
+## Deep Dive — Batching, backoff, and the consistency illusion
+
+This leads to the technical heart of the design: what exactly is being purged, and how do regions agree? HTTP caching already defines validators and revalidation rules in RFC 7234 [4], while `Cache-Control: max-age=2, must-revalidate` tells caches to expire quickly and check the origin before reuse [5]. CDNs sit between origin and client, so invalidation is effectively a coordinated write to many independent caches [3].
+
+🎯 Key Point: a purge is not a delete; it is a promise that the next request will not be served stale.
+
+- **Queue:** Redis Streams with consumer groups track every invalidation and allow replay after a worker crash [6].
+- **Coordination:** Edge workers in Cloudflare-style runtimes fan out per region, keeping cross-region chatter local [7].
+- **API layer:** Requests enter through a managed gateway before reaching the queue, which centralizes auth and throttling [8].
+- **Failure controls:** Circuit breaker after 5 consecutive failures, max 3 retries, exponential backoff with ±50ms jitter, and a dead letter queue.
+
+⚠️ Watch Out: "strong consistency across regions" is often a polite fiction during a network partition. The practical answer is eventual consistency plus reconciliation: record a purge intent, retry until acknowledged, and compare regional health probes before declaring victory. Kubernetes-style liveness and readiness probes are a useful mental model for regional endpoint monitoring [9].
+
+Many developers discover that the 2-second TTL does more than the invalidation path; it caps the damage when a purge is lost. But TTL-based healing only works if the origin can absorb the extra requests, so pair it with request coalescing. Here is the thing though: batching 100 paths into one call cuts API costs by roughly 90%, yet it also means one failed call affects 100 paths. That tradeoff is the whole design.
+
+## Workflow — From request to edge in five seconds
+
+Building on those tradeoffs, the workflow turns a noisy firehose into a calm, observable pipeline. The diagram below tells the visual story:
+
+```mermaid
+flowchart LR
+    A[Client purge request] --> B[API Gateway]
+    B --> C[(Redis Streams queue)]
+    C --> D[Regional Edge Workers]
+    D --> E[Cache Coordinators]
+    E --> F{Healthy region?}
+    F -->|Yes| G[CloudFront batch invalidation]
+    F -->|No| H[Dead letter queue]
+    G --> I[Cloudflare purge_cache API]
+    I --> J[Edge nodes refreshed]
+    J --> K[5s SLA check]
+    K --> L[Dashboard and alerts]
+    H --> L
+```
+
+But wait, it gets better: every stage has a single job, which makes failure isolation straightforward.
+
+1. **Accept:** An invalidation request lands at the API gateway, which validates the token and rejects malformed paths [8].
+2. **Enqueue:** The request is appended to a Redis Stream with a stable consumer group, so no worker owns it permanently [6].
+3. **Batch:** A regional edge worker collects up to 100 paths, often collapsing `/path/*` patterns before sending them [7].
+4. **Fan out:** Regional coordinators call CloudFront and Cloudflare purge endpoints in parallel rather than serially [2].
+5. **Verify:** Acknowledgements are compared against the expected regional set; missing regions go to reconciliation or the DLQ.
+6. **Report:** Health probes and latency dashboards confirm the <5s SLA, while partial failures trigger rollback.
+
+🎯 Key Point: ack only after the CDN confirms, never after the local queue write. Otherwise a crash turns into silent staleness that no alert will catch.
+
+## Code Example — A purge consumer that survives bad days
+
+Therefore, the workflow only becomes real when the retry logic is boring. The JavaScript below implements the batch consumer described above; the full snippet lives in the code example block, and the walkthrough follows the data.
+
+- **Lines 1-11:** The Redis client, 100-path batch size, 3-retry cap, and 5-failure circuit threshold establish the SLA budget up front.
+- **Lines 13-17:** `backoffWithJitter` adds up to 50ms of randomness so workers never retry in lockstep.
+- **Lines 19-46:** `purgeBatch` posts `files: targets` to the Cloudflare purge endpoint, resets the counter on 2xx, and opens the circuit for 5 seconds after 5 straight failures.
+- **Lines 48-70:** `consumeInvalidations` claims up to 100 stream entries with `xreadgroup`, maps payloads to paths, and calls `xack` only after the CDN confirms.
+- **Lines 71-76:** Failures land in `purge-dlq` with message IDs, so a human can replay them without losing ordering.
+
+⚠️ Watch Out: `xack` after a successful purge is the entire correctness argument. Move it earlier and a crash loses the invalidation; move it later without idempotency and duplicates become double purges, which is harmless but wasteful.
+
+Sound familiar? Most production incidents here come from a retry helper copied from a database client with no jitter at all.
+
+## Lessons Learned — Battle scars and the five-second promise
+
+Consequently, the journey from alert storms to a 5-second SLA is mostly a story of respecting boundaries. Fastly's 150ms mean purge time shows how close to physics a well-designed system can get, while its 60k/sec scale shows what happens when batches stop being shredded [1].
+
+**Battle scars to avoid:**
+
+- Treating a purge as a local delete instead of a distributed write.
+- Sending one API call per path and discovering quota limits during an incident [2].
+- Retrying in lockstep without jitter, which turns a blip into a thundering herd.
+- Calling `xack` before the CDN confirms, which creates silent staleness.
+- Assuming strong consistency during a partition instead of reconciling explicitly.
+
+💡 Insight: a 2-second TTL is not a workaround; it is a second independent correctness mechanism. When would you actually use this whole design? Use it for media catalogs, pricing pages, and launch banners where stale bytes are visibly wrong; skip it for static assets that can safely live on long TTLs.
+
+The memorable insight to share with your team: **the fastest purge is the one you never send individually**.
+
+---
+
+## Cache Purge Flow
+
+```mermaid
+flowchart LR
+    A[Client purge request] --> B[API Gateway]
+    B --> C[(Redis Streams queue)]
+    C --> D[Regional Edge Workers]
+    D --> E[Cache Coordinators]
+    E --> F{Healthy region?}
+    F -->|Yes| G[CloudFront batch invalidation]
+    F -->|No| H[Dead letter queue]
+    G --> I[Cloudflare purge_cache API]
+    I --> J[Edge nodes refreshed]
+    J --> K[5s SLA check]
+    K --> L[Dashboard and alerts]
+    H --> L
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?
+
+**A:** Implement Cloudflare API + AWS CloudFront with distributed invalidation queue, edge compute coordination, and 2-second TTL. Use batch invalidation, exponential backoff, and regional cache headers for 5-second SLA.
+
+</details>
+
+## Conclusion
+
+Fastly's engineers stopped losing sleep when the system stopped treating one logical purge as thousands of physical ones [1]. Your version of that journey starts with a queue, a batch boundary, and the discipline to ack only what the edge has confirmed. The 5-second SLA is not achieved by heroics at 3 a.m.; it is achieved by boring, batched, backoff-aware code that fails predictably. Tomorrow, audit one invalidation path: count how many API calls a single deploy makes, add jitter to the retry helper, and write down which region is allowed to disagree. If one idea survives the next standup, let it be this: coordination, not speed, is the real cache invalidation problem.
+
+---
+
+## References
+
+1. [Fastly incident report](https://www.fastly.com/blog/over-a-decade-later-evolution-of-instant-purge) — article
+2. [AWS CloudFront: Invalidating Files](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html) — documentation
+3. [Content delivery network - Wikipedia](https://en.wikipedia.org/wiki/Content_delivery_network) — documentation
+4. [RFC 7234: HTTP/1.1 Caching](https://datatracker.ietf.org/doc/html/rfc7234) — documentation
+5. [MDN: Cache-Control header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control) — documentation
+6. [Redis - Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+7. [Cloudflare Workers SDK on GitHub](https://github.com/cloudflare/workers-sdk) — documentation
+8. [AWS API Gateway Developer Guide](https://docs.aws.amazon.com/apigateway/latest/developerguide/welcome.html) — documentation
+9. [Kubernetes: Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

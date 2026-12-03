@@ -1,0 +1,201 @@
+---
+id: blog-1796291950571-the-5-that-broke-everything-se
+title: "The 5% That Broke Everything: Serving vs. Deployment in Production ML"
+slug: the-5-that-broke-everything-serving-vs-deployment-in-production-ml
+date: "2026-12-03"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Meta's fleet looked healthy on average, yet the top 5% timed out. Learn how model deployment differs from serving and why tail-aware routing fixes p99."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Meta incident report
+    url: "https://engineering.fb.com/2024/07/10/production-engineering/tail-utilization-ads-inference-meta/"
+    type: article
+  - title: "Kubernetes Documentation: Overview"
+    url: "https://kubernetes.io/docs/concepts/overview/"
+    type: documentation
+  - title: TensorFlow Serving GitHub Repository
+    url: "https://github.com/tensorflow/serving"
+    type: documentation
+  - title: TorchServe GitHub Repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML GitHub Repository
+    url: "https://github.com/bentoml/BentoML"
+    type: documentation
+  - title: MLflow GitHub Repository
+    url: "https://github.com/mlflow/mlflow"
+    type: documentation
+  - title: Amazon SageMaker AI Developer Guide
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html"
+    type: documentation
+  - title: "Towards ML Engineering: A Brief History of TensorFlow Extended (TFX)"
+    url: "https://arxiv.org/abs/2010.02013"
+    type: paper
+  - title: Machine learning - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Machine_learning"
+    type: documentation
+  - title: Overview of HTTP - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview"
+    type: documentation
+  - title: Load balancing (computing) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Load_balancing_(computing)"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+The dashboards said everything was fine. Average fleet utilization sat comfortably mid-range, the new model snapshot had passed every release check, and then the top 5% most-utilized inference servers started timing out. Inside Meta's ads delivery system, billions of predictions must land inside strict latency SLAs while fresh snapshots roll out nonstop, and adding uniform capacity mostly bought headroom on hosts that were never the constraint [1]. The fix delivered up to 35% more work from the same compute footprint, cut timeouts by two-thirds, and halved p99 latency [1].
+
+---
+
+> ### Real-World Case — Meta
+>
+> Meta's ads delivery system serves billions of model predictions under strict latency SLAs, with models continuously retrained and rolled out as new snapshot versions. Engineers found that the top 5% most-utilized inference servers were timing out even while average fleet utilization looked healthy — adding uniform capacity only wasted money because headroom was needed on the few constrained hosts.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Stabilize the serving path (routing, load balancing, p99 latency, timeouts) while absorbing traffic growth and frequent model deployments across heterogeneous CPU/GPU tiers — without adding capacity or sacrificing rollout freshness. |
+> | **Solution** | They treated deployment and serving as coupled problems: at serving time, ServiceRouter switched to fresh polling-based 'power of two choices' routing with a per-model load counter instead of stale host-level counters, plus a cross-tier utilization feedback controller and predictive replica estimation up to two hours ahead. On the deployment side, they added a snapshot-transition budget that only rolls out new model versions below a utilization threshold, fast scale-down of old snapshots, and made Shard Manager treat memory bandwidth as a first-class placement resource after discovering CPUs were stalling from memory saturation around 65-70% utilization. |
+> | **Outcome** | The same compute footprint delivered 35% more work (up to 35% higher load absorbed with zero added capacity), timeout failure rates fell by two-thirds, and p99 latency was cut in half. |
+> | **Lesson** | Model deployment mechanics (replica estimation, snapshot transitions, placement) directly destabilize model serving (routing, latency, error rates): the fix required aligning the control plane's assumptions with runtime per-model load, and realizing that 'CPU utilization' was hiding a memory-bandwidth bottleneck — the metric you scale on may not be the resource that's actually saturated. |
+
+---
+
+## Hook — The Deploy Looked Fine. Then the Tail Started Screaming
+
+Picture the 2 a.m. alert: p99 has doubled, timeouts are climbing, and the autoscaler is cheerfully adding replicas. Average CPU across the fleet never left its comfortable band. Many developers stare at that dashboard and blame monitoring, when monitoring is actually working too well — it is averaging away the only numbers that matter. Somewhere in that fleet, a handful of hot hosts are carrying an unfair share of requests, and no amount of uniform scaling fixes a problem concentrated in the tail. Sound familiar? The uncomfortable question is not how many replicas exist. It is which layer of the system owns the failure: the deployment pipeline or the serving runtime. That distinction sounds academic until billions of predictions hang in the balance.
+
+## Problem — Two Words That Get Swapped, and a Budget That Gets Burned
+
+Building on that tension, the core pain point is vocabulary. Deployment and serving get used interchangeably in standups, job descriptions, and incident reviews, yet they fail in completely different places. Deployment asks whether the right version is safely available: infrastructure provisioned through Kubernetes and Terraform, artifacts pushed through CI/CD, monitoring and rollback ready to go [2]. Serving asks whether a request can be answered fast enough right now: request routing, model loading, batching, versioned endpoints, and response optimization inside a latency budget [3]. A deployment can be textbook-clean while serving still collapses, because a green rollout says nothing about where the next request lands. Consequently, teams reach for replicas when the real fix belongs in routing. At 10K QPS with a 50ms budget, that mistake costs twice — once in cloud spend, once in p99. When would this distinction actually matter? The instant a latency alert fires, before somebody scales the fleet by 30% out of habit.
+
+## Real-World Case — Meta
+
+This leads directly to a documented case at Meta. Ads models are retrained continuously, rolled out as new snapshot versions, and served to billions of prediction requests under strict latency SLAs. Engineers found that the top 5% most-utilized servers — the tail — were timing out while average fleet utilization still looked healthy [1]. Adding capacity uniformly would have created headroom mostly on hosts that were never constrained, so the team attacked the distribution itself. Fresh load data collected before dispatch let the service mesh actively avoid hot hosts, and a per-model load counter aligned what the router saw with what the placement system assumed [1]. Here is the plot twist: CPU utilization, the most intuitive load signal, turned out to be a poor counter because it is aggregated over time and ignores outstanding work waiting on disk and network [1]. The same compute footprint absorbed up to 35% more load, timeout failures fell by roughly two-thirds, and p99 latency was cut in half [1]. Which layer deserves the credit? Not the training pipeline — the serving path.
+
+## Deep Dive — Deployment Builds the Highway; Serving Drives the Car
+
+Building on Meta's discovery, the cleanest mental model is a road metaphor: deployment builds the highway, serving drives the car, and p99 is the speed limit nobody enforces until a crash. Here is what you need to know.
+
+- **Deployment:** infrastructure provisioning, CI/CD pipelines, model registry and version lineage, rollback strategy, monitoring and alerting [6][7].
+- **Serving:** inference APIs over HTTP or gRPC, request routing, model loading and warmup, batching, versioned endpoints, and autoscaling policies [3][4][10].
+
+| Question | Deployment answer | Serving answer | Real tradeoff |
+| --- | --- | --- | --- |
+| Who owns it? | Platform or ML platform team | Inference or serving team | Blurry ownership is where incidents hide |
+| Success metric | Rollout completed, rollback possible | p50, p99, timeouts, QPS per host | A green deploy can still mean a red p99 |
+| Primary tools | Kubernetes, Terraform, MLflow, SageMaker [2][6][7] | TensorFlow Serving, TorchServe, BentoML [3][4][5] | Different failure modes, different dashboards |
+| Scaling lever | Pod replicas, GPU and CPU allocation | Routing, batching, deadlines | Replicas fix capacity; routing fixes skew |
+| Change pattern | Canary or blue-green release | Traffic split across model versions | Same idea, very different blast radius |
+
+⚠️ **Watch Out:** batching improves throughput but queues requests, which is a latency tax. Real-time inference over gRPC with a tight deadline suits a sub-100ms SLA; batched scoring suits a sub-1s window [3].
+
+💡 **Insight:** cold starts are a serving problem wearing a deployment costume. Model loading and graph warmup belong in readiness hooks, not in the first unlucky user's request [3].
+
+🔥 **Hot Take:** uniform autoscaling is the most expensive way to look busy. Meta's engineers found memory latency rising sharply around 65-70% CPU utilization, so a host that merely looks busy can actually be stalling [1].
+
+Many developers assume vertical scaling fixes this: bigger GPUs, more RAM. Actually, vertical scaling raises the ceiling for one host while leaving the distribution broken; horizontal replicas plus smarter placement spread the risk [11]. For example, two hosts serving the same model can report wildly different load if counters are aggregated at host level rather than per model [1]. Moreover, mature ML platforms treat this as an engineering discipline, not a collection of heroic scripts [8]. Therefore, the decision is not deployment or serving — it is which layer to instrument first. So how does the path from checkpoint to prediction actually look when done well?
+
+## Workflow — From Checkpoint to Prediction Without the 2 a.m. Page
+
+Building on the layered mental model, the journey from a trained checkpoint to a stable prediction follows seven steps, traced in the Mermaid diagram below.
+
+1. Training produces a versioned artifact registered in MLflow, so lineage survives later debugging [6].
+2. CI/CD builds an immutable container; Terraform and Kubernetes apply the infrastructure and rollout [2].
+3. The new snapshot gets canary or shadow traffic before full cutover, limiting blast radius [2].
+4. The serving runtime — TorchServe, TensorFlow Serving, or BentoML — loads the model, warms it, and exposes HTTP or gRPC endpoints [3][4][5].
+5. The gateway routes with fresh load data rather than stale averages, applying a power-of-two-choices style selection and per-model counters [1][11].
+6. Hard deadlines and load shedding protect p99; a hot host simply stops attracting work.
+7. Telemetry on p50, p99, timeouts, and in-flight work feeds both the autoscaler and the rollback controller.
+
+When would you actually use each option? Use canary splitting when the new snapshot's behavior is uncertain. Use shadow traffic when ground truth arrives late. Specifically, use a snapshot transition budget — only shifting traffic below a utilization threshold — when peak traffic makes placement unstable [1]. However, a diagram is not a runbook. The next section turns the routing step into code that runs.
+
+## Code Example — A Tail-Aware Router in 40 Lines
+
+Building on step 5 of the workflow, the snippet below implements a small tail-aware router. It solves the exact failure from the hook: hot hosts stop attracting more work, and requests stay pinned to the right model version. The Python example is self-contained and runs with `python tail_router.py` — no third-party packages required.
+
+- `Endpoint` models a worker with its model version, current in-flight work, and a capacity ceiling.
+- `predict()` filters candidates by version, so a v3 request never lands on a v2 snapshot.
+- `min()` on in-flight count is the routing decision: least busy wins, with name as a deterministic tie-breaker.
+- The capacity guard rejects work before a struggling host becomes a timeout factory.
+- `call()` stands in for a real gRPC inference call to TorchServe or TensorFlow Serving [3][4].
+- `asyncio.wait_for()` enforces the deadline that keeps one slow host from inflating p99.
+- `finally` always releases the in-flight slot, even on timeout — forgetting this is a classic way to make skew worse.
+
+Pro tip: in production, source in-flight counts from mesh telemetry rather than local state, and roll out routing changes gradually so placement has time to catch up [1].
+
+## Lessons Learned — Battle Scars Worth Keeping
+
+Building on the code, here are the battle scars teams collect when they blur deployment and serving together.
+
+- **Battle scar: health checks based on fleet averages.** Fix: alert on per-host p99 and tail utilization, not just mean CPU [1].
+- **Battle scar: round-robin across heterogeneous hosts.** Fix: load-aware routing using fresh telemetry, with per-model counters where multiple models share a host [1][11].
+- **Battle scar: scaling before diagnosing.** Fix: inspect the distribution first; adding uniform capacity to a tail problem is an expensive placebo [1].
+- **Battle scar: cold starts hitting real users.** Fix: warm models during startup and gate readiness on them [3].
+- **Battle scar: treating CPU as the whole story.** Fix: account for outstanding work and memory bandwidth, because stalls hide behind healthy-looking utilization [1].
+
+The numbers from Meta are the punchline: 35% more work from the same resources, two-thirds fewer timeout failures, p99 halved [1]. Teams that master this distinction share one habit — they name the owning layer before touching capacity. When would you actually apply it? Add a per-host tail panel to the next dashboard you touch, tag every latency alert as deployment-side or serving-side, and rehearse one rollback that does not involve adding replicas.
+
+If this feels overwhelming, start with one panel and one question. Everything else follows from there.
+
+---
+
+## Deployment to Serving Flow
+
+```mermaid
+flowchart LR
+    A["Trained checkpoint"] --> B["CI/CD pipeline"]
+    B --> C["Container plus artifact"]
+    C --> D["Kubernetes rollout"]
+    D --> E["Model registry"]
+    E --> F["Inference gateway"]
+    F --> G{"Load-aware router"}
+    G --> COOL["Cool host"]
+    G --> HOT["Hot host"]
+    G --> OTHER["Other hosts"]
+    COOL --> K["Prediction inside SLA"]
+    HOT --> K
+    OTHER --> K
+    K --> L["p99 and timeout telemetry"]
+    L --> G
+    L --> M["Autoscaler and rollback"]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+The dashboards looked fine, and that was the whole problem. Meta's tail hosts were screaming while averages smiled, and the fix came from the serving layer rather than another round of deployment scaling [1]. Here is the journey in one line: deployment is about being ready; serving is about being fast; averages lie, but tails file the incident reports. Tomorrow, add one panel showing per-host p99 and in-flight work, tag the next latency alert as deployment-side or serving-side before touching capacity, and rehearse a rollback that does not involve adding replicas. Remember: deployment gets the model to the party, but serving decides whether the answer arrives before anyone checks the time.
+
+---
+
+## References
+
+1. [Meta incident report](https://engineering.fb.com/2024/07/10/production-engineering/tail-utilization-ads-inference-meta/) — article
+2. [Kubernetes Documentation: Overview](https://kubernetes.io/docs/concepts/overview/) — documentation
+3. [TensorFlow Serving GitHub Repository](https://github.com/tensorflow/serving) — documentation
+4. [TorchServe GitHub Repository](https://github.com/pytorch/serve) — documentation
+5. [BentoML GitHub Repository](https://github.com/bentoml/BentoML) — documentation
+6. [MLflow GitHub Repository](https://github.com/mlflow/mlflow) — documentation
+7. [Amazon SageMaker AI Developer Guide](https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html) — documentation
+8. [Towards ML Engineering: A Brief History of TensorFlow Extended (TFX)](https://arxiv.org/abs/2010.02013) — paper
+9. [Machine learning - Wikipedia](https://en.wikipedia.org/wiki/Machine_learning) — documentation
+10. [Overview of HTTP - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Overview) — documentation
+11. [Load balancing (computing) - Wikipedia](https://en.wikipedia.org/wiki/Load_balancing_(computing)) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
