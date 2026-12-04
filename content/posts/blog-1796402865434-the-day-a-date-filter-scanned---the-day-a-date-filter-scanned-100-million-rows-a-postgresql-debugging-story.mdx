@@ -1,0 +1,199 @@
+---
+id: blog-1796402865434-the-day-a-date-filter-scanned-
+title: "The Day a Date Filter Scanned 100 Million Rows: A PostgreSQL Debugging Story"
+slug: the-day-a-date-filter-scanned-100-million-rows-a-postgresql-debugging-story
+date: "2026-12-04"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn to debug slow PostgreSQL date-range queries on 100M-row partitioned tables using EXPLAIN, partition pruning, indexes, and clustering tips."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: GitLab incident report
+    url: "https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/database_partitioning/"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Multicolumn Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes-multicolumn.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: "Wikipedia: Database index"
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+At GitLab, the primary PostgreSQL database grew to multi-terabyte scale as time-ordered tables like audit events and webhook logs piled up into hundreds of millions of rows [1]. Date-filtered queries and retention cleanup became slow and operationally risky, until partitioning turned full-table pain into targeted, predictable access. If you have ever watched a 'simple' date range query crawl across a 100-million-row partitioned table, you know the uneasy feeling that follows. This is the story of how to read that slowdown in an EXPLAIN plan and fix it before it owns your on-call shift.
+
+---
+
+> ### Real-World Case — GitLab
+>
+> GitLab's primary PostgreSQL database grew to multi-terabyte scale, with time-ordered tables like audit events and webhook logs accumulating hundreds of millions of rows. Date-filtered queries and retention cleanup were becoming slow and operationally risky as single large tables kept growing.
+>
+> | | |
+> |---|---|
+> | **Challenge** | They needed date-range queries to scan only relevant data (not entire 100M+ row tables) and to make old-data removal fast, while confirming PostgreSQL was actually pruning partitions and using indexes in execution plans. |
+> | **Solution** | GitLab adopted PostgreSQL native declarative range partitioning on time-based keys aligned to query patterns, then paired it with targeted indexes on partitioned tables. Engineers validated fixes with EXPLAIN/EXPLAIN ANALYZE to confirm partition pruning, check index scans vs sequential scans, and avoid expensive sorts over oversized row sets; old data was handled by detaching/dropping partitions instead of mass deletes. |
+> | **Outcome** | Partitioning limited date-bounded queries to relevant partitions (dramatically reducing scanned rows versus full-table scans) and turned retention from heavy DELETE workloads into near-instant partition detach/drop operations, improving query predictability and database maintenance at scale. |
+> | **Lesson** | At 100M+ rows, partitioning only helps when the partition key matches query filters; always verify pruning and index usage in EXPLAIN, and design indexes/maintenance around the partitioning strategy. |
+
+---
+
+## Hook — The Query That Should Have Been Instant
+
+Picture this: a dashboard asks for one month of completed events, the table is partitioned by date, and everyone expects a quick win. Instead, the query drags on, CPU spikes, and the database starts sweating. Sound familiar? The stakes are real because slow date-range queries do not just annoy developers; they delay incident response, bloat maintenance windows, and make retention jobs risky [1]. This is the moment where curiosity pays off: when a partitioned table is still slow, the database is usually trying to tell you exactly why.
+
+## Problem — Why Partitioning Alone Does Not Guarantee Speed
+
+Building on that painful moment, the core problem is a mismatch between how the data is organized and how the query asks for it. Partitioning splits a large table into smaller physical pieces, which can limit scans to relevant partitions when pruning works correctly [2][7]. However, pruning is only the first gate. A query can still be slow if the planner picks sequential scans inside the right partition, if an index does not match the filter pattern, or if an expensive sort or hash aggregate eats memory and time [3]. Therefore, the real challenge is not 'add partitioning' but 'prove the planner is using it well.' For teams managing 100M-row tables, that difference separates predictable performance from late-night firefighting.
+
+## Real-World Case — GitLab's Scaling Pressure
+
+This leads directly to GitLab's documented experience. As GitLab's primary PostgreSQL database reached multi-terabyte scale, time-ordered tables such as audit events and webhook logs accumulated hundreds of millions of rows, making date-filtered queries and retention cleanup increasingly slow and operationally risky [1]. The key lesson was not magical hardware; it was structural: partitioning limited date-bounded queries to relevant partitions, dramatically reducing scanned rows versus full-table scans, and turned retention from heavy DELETE workloads into near-instant partition detach or drop operations [2]. Consequently, query performance became more predictable and maintenance became safer at scale. That real-world outcome sets the bar for what your EXPLAIN plan should prove.
+
+## Deep Dive — What to Read in the EXPLAIN Plan
+
+With that case in mind, the next move is to open the query plan and read it like a detective report. Start with partition pruning: the plan should show only the partitions matching the date range, not every partition in the set [2][3]. If pruning fails, check the filter type, data types, and whether the partition key aligns with the query pattern. Next, compare index scans versus sequential scans. On a selective date-and-status filter, a sequential scan inside a large partition is a red flag that the planner lacks a helpful index or statistics [3][8]. Then look for expensive nodes: sorts, hash aggregates, and large buffers spilled to disk. Moreover, examine row estimates versus actual rows; bad estimates often point to stale statistics. Finally, consider access order. Even when an index is used, random I/O can dominate unless the data layout supports the query. A composite index on (event_date, status) can match the WHERE clause directly, while clustering can improve locality for repeated range scans [6][8].
+
+## Workflow — A Repeatable Optimization Playbook
+
+Turning those observations into action works best as a repeatable workflow. First, capture a baseline with EXPLAIN (ANALYZE, BUFFERS) so you can see actual timing, rows, and I/O [3]. Second, verify pruning and confirm only expected partitions appear. Third, inspect scan type and join/sort nodes to identify the real bottleneck. Fourth, add a composite index that matches the filter order, create it concurrently to avoid blocking writes, and refresh statistics with ANALYZE [2][4]. Fifth, re-run the same EXPLAIN and compare before-and-after costs and buffers. If range scans remain I/O-heavy, evaluate clustering or a different partition key. The diagram below maps this decision path so you can move from symptom to fix without guessing.
+
+flowchart TD
+    A[Slow date-range query] --> B[Run EXPLAIN ANALYZE BUFFERS]
+    B --> C{Partition pruning working?}
+    C -->|No| D[Fix partition key, bounds, or filter type]
+    C -->|Yes| E{Index scan used?}
+    E -->|No| F[Create composite index on date + filtered column]
+    E -->|Yes| G{Expensive sort or hash node?}
+    G -->|Yes| H[Check work_mem, stats, and index order]
+    G -->|No| I[Check data locality and bloat]
+    D --> J[ANALYZE and re-test]
+    F --> J
+    H --> J
+    I --> J
+    J --> K{Latency and buffers improved?}
+    K -->|No| L[Revisit partition strategy or clustering]
+    K -->|Yes| M[Ship change and monitor]
+
+## Code Example — Diagnose, Index, and Verify
+
+Now that the workflow is clear, here is a practical implementation you can run in a maintenance window or staging environment. The script captures the plan, adds a composite index that matches the query predicate, refreshes planner statistics, and optionally clusters the table for better locality. The key is to measure before and after, not to apply changes on faith. CREATE INDEX CONCURRENTLY avoids write locks during index builds, and ANALYZE gives the planner fresh statistics to choose a better plan [4][5]. If clustering is considered, remember it can lock the table, so timing matters.
+
+```bash
+#!/usr/bin/env bash
+# Diagnose and optimize a slow date-range query on a partitioned events table
+set -euo pipefail
+
+# 1) Baseline: confirm pruning, scan type, and expensive nodes
+psql "$DATABASE_URL" <<'SQL'
+EXPLAIN (ANALYZE, BUFFERS, VERBOSE)
+SELECT id, event_date, status, payload
+FROM events
+WHERE event_date >= '2024-01-01'
+  AND event_date <  '2024-02-01'
+  AND status = 'completed';
+SQL
+
+# 2) Add a composite index aligned to the WHERE clause (no write blocking)
+psql "$DATABASE_URL" <<'SQL'
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_date_status
+ON events (event_date, status);
+SQL
+
+# 3) Refresh planner statistics so row estimates improve
+psql "$DATABASE_URL" -c "ANALYZE events;"
+
+# 4) Optional: physically reorder data for locality (locks table; schedule carefully)
+psql "$DATABASE_URL" <<'SQL'
+CLUSTER events USING idx_events_date_status;
+SQL
+
+# 5) Re-check the plan to verify pruning, index usage, and lower buffers
+psql "$DATABASE_URL" <<'SQL'
+EXPLAIN (ANALYZE, BUFFERS, VERBOSE)
+SELECT id, event_date, status, payload
+FROM events
+WHERE event_date >= '2024-01-01'
+  AND event_date <  '2024-02-01'
+  AND status = 'completed';
+SQL
+```
+
+What to look for after step 5: fewer partitions scanned, an index scan or bitmap index scan on the target partition(s), lower shared buffer hits/reads, and no surprise sort spilling to disk. If the plan still looks wrong, the partition key or query shape may need a deeper rethink [2].
+
+## Lessons Learned — Make the Fast Path Obvious
+
+Stepping back from the mechanics, the bigger lesson is simple: partitioning is a powerful tool, but it is not a performance guarantee. GitLab's experience shows the payoff when structure matches access patterns: less data scanned, faster queries, and safer retention operations [1]. For your own systems, the actionable checklist is clear. Prove partition pruning first. Confirm index usage second. Hunt expensive sorts and bad estimates third. Then ship the smallest fix that changes the plan, usually a well-chosen composite index and fresh statistics [3][6]. Here is the pro tip many teams learn the hard way: never celebrate a schema change until EXPLAIN (ANALYZE, BUFFERS) shows the win in real numbers. If this feels overwhelming, you are not alone. Start with one slow query, one plan, and one measurable improvement tomorrow.
+
+---
+
+## Query Optimization Flow
+
+```mermaid
+flowchart TD
+    A[Slow date-range query] --> B[Run EXPLAIN ANALYZE BUFFERS]
+    B --> C{Partition pruning working?}
+    C -->|No| D[Fix partition key, bounds, or filter type]
+    C -->|Yes| E{Index scan used?}
+    E -->|No| F[Create composite index on date + filtered column]
+    E -->|Yes| G{Expensive sort or hash node?}
+    G -->|Yes| H[Check work_mem, stats, and index order]
+    G -->|No| I[Check data locality and bloat]
+    D --> J[ANALYZE and re-test]
+    F --> J
+    H --> J
+    I --> J
+    J --> K{Latency and buffers improved?}
+    K -->|No| L[Revisit partition strategy or clustering]
+    K -->|Yes| M[Ship change and monitor]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The next time a date filter crawls through a 100-million-row partitioned table, do not guess. Open EXPLAIN, prove pruning, verify index usage, and fix the plan with evidence. That is how teams turn scary database growth into boring, reliable performance.
+
+---
+
+## References
+
+1. [GitLab incident report](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/database_partitioning/) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html) — documentation
+7. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+8. [Wikipedia: Database index](https://en.wikipedia.org/wiki/Database_index) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

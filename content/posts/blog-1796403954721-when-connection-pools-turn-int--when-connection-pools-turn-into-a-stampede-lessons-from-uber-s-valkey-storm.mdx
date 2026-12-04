@@ -1,0 +1,155 @@
+---
+id: blog-1796403954721-when-connection-pools-turn-int
+title: "When Connection Pools Turn Into a Stampede: Lessons from Uber's Valkey Storm"
+slug: when-connection-pools-turn-into-a-stampede-lessons-from-uber-s-valkey-storm
+date: "2026-12-04"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: advanced
+tags: ["asyncio", "aiohttp", "concurrency"]
+description: "Learn how to build an aiohttp connection pool with semaphores, exponential backoff, and circuit breakers, inspired by Uber's Valkey connection storm."
+question: How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+sources:
+  - title: Uber incident report
+    url: "https://valkey.io/blog/managing-connection-storms-in-valkey-at-scale/"
+    type: article
+  - title: Connection pool
+    url: "https://en.wikipedia.org/wiki/Connection_pool"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: article
+  - title: Exponential backoff
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: article
+  - title: asyncio synchronization primitives
+    url: "https://docs.python.org/3/library/asyncio-sync.html"
+    type: documentation
+  - title: aio-libs/aiohttp
+    url: "https://github.com/aio-libs/aiohttp"
+    type: documentation
+  - title: Connection management in HTTP/1.x
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Connection_management_in_HTTP_1.x"
+    type: documentation
+  - title: Understanding Database Connection Pooling
+    url: "https://www.digitalocean.com/community/tutorials/understanding-database-connection-pooling"
+    type: blog
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | backend | asyncio, aiohttp, concurrency |
+
+When Uber shared how it runs roughly 1 billion RPS across 2,000 cache clusters, it revealed a brutal failure mode: a single slow Valkey node triggered thousands of clients to reconnect at once, pushing the node to 100% CPU and cascading into a fleet-wide outage [1]. Picture this: your service is healthy, your cache is "mostly fine," and then a tiny blip unleashes a thundering herd that finishes the job. If you build async services with aiohttp, this is the kind of invisible math that can wake you up at 3 a.m. The good news? With the right pool manager, you can turn panic into graceful degradation.
+
+---
+
+> ### Real-World Case — Uber
+>
+> Uber runs roughly 1 billion RPS across 2,000 cache clusters, and each stateless service instance keeps a pool of p connections per Valkey node. That means a single node can see n×p connections—tens of thousands for a large service. When a node briefly slowed or disappeared, thousands of instances detected the I/O error at once, closed their pooled connections, and immediately reconnected, creating a connection storm that drove the node to 100% CPU and turned a transient blip into a fleet-wide outage.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Stop retry and reconnect amplification from exhausting connection pools and cascading across the fleet. Uber needed to keep established traffic flowing while one node was degraded, and prevent thousands of clients from synchronizing their reconnects. |
+> | **Solution** | Uber first used iptables rules to cut traffic to the affected node and break the feedback loop. Longer term, it upgraded Go Redis v8 to v9 to remove aggressive connection reaping, added fair queuing for new requests, explicit I/O timeouts independent of application timeouts, and per-node client-side rate limiters plus circuit breakers. Its proxy also prioritized established connections over new ones, and Uber moved toward multiplexing to reduce connection fanout. |
+> | **Outcome** | The pool math alone put tens of thousands of connections on a single node for large services, and during storms nodes hit 100% CPU. After adding client-side rate limits, circuit breakers, fair queuing, and better timeouts, the client fleet could no longer amplify one degraded node into a cluster outage. Uber also reduced effective connection rate through client-side caching, request deduplication, batching, and multiplexing. |
+> | **Lesson** | A retry/reconnect policy that is correct for one client can be catastrophic at fleet scale. Graceful degradation requires fleet-level backpressure—bounded connection creation, per-node circuit breakers, and prioritizing in-flight work—not just larger pools or longer timeouts. |
+
+---
+
+## Hook — The Thundering Herd Hiding in Your Pool
+
+Connection pools feel like a safe default: reuse connections, save time, move fast. But here is the thing though: every pooled connection is also a promise your downstream must keep [2]. When a service has many instances and each instance holds multiple connections per node, the numbers multiply quietly. That quiet math becomes loud the moment a dependency stumbles. Sound familiar? A small timeout turns into retries, retries turn into reconnects, and suddenly your "optimization" is a traffic cannon aimed at the weakest node.
+
+## Problem — When Resilience Tools Become Failure Multipliers
+
+The core challenge is not just handling a slow request; it is preventing recovery behavior from making the incident worse. Under load, naive clients retry too fast, reopen too many sockets, and ignore shared failure signals. Without limits, a semaphore-less pool can flood a dependency, while missing timeouts leave coroutines hanging and consuming resources [5]. Add in connection leaks and unclear error propagation, and you get a system that fails loudly and recovers badly. The stakes are real: higher latency, wasted compute, and outages caused by your own clients rather than the original fault.
+
+## Real-World Case — Uber's Valkey Connection Storm
+
+Uber's engineering team documented how stateless service instances each kept a pool of connections per Valkey node, meaning one node could face n×p connections—tens of thousands for large services [1]. When a node slowed or disappeared, instances detected I/O errors, closed pooled connections, and immediately reconnected in unison. That reconnect storm drove nodes to 100% CPU and transformed a transient blip into a broader outage. After adding client-side rate limits, circuit breakers, fair queuing, and better timeouts, the fleet stopped amplifying failures [1]. Uber also cut connection pressure with client-side caching, request deduplication, batching, and multiplexing, proving that resilience is as much about client behavior as server capacity.
+
+## Deep Dive — The Building Blocks of Graceful Degradation
+
+A production-grade aiohttp pool manager needs four cooperating defenses. First, a semaphore caps concurrency so your process cannot open unbounded connections during spikes [5][6]. Second, exponential backoff spaces out retries to avoid synchronized hammering when a dependency is flaky [4]. Third, a circuit breaker trips after repeated failures, failing fast instead of wasting time on a known-bad path [3]. Fourth, disciplined timeout and connection management prevents stuck requests and socket churn [7]. The trade-off is intentional: you sacrifice a bit of immediate throughput to protect the system from collapse. That is the essence of graceful degradation—serve less, but stay alive.
+
+## Workflow — A Controlled Request Path Under Pressure
+
+Building on the defenses above, the workflow becomes a gated pipeline. Each request first acquires a semaphore slot, then checks circuit state before touching the network. If the breaker is open, the request fails fast. If closed, the client issues the call with a strict timeout. Success resets failure counters; failure records state and triggers backoff before the next attempt. This keeps reconnects paced, limits blast radius, and gives the downstream time to recover [2][8]. The diagram below shows how the pool, breaker, and retry logic work together instead of fighting each other.
+
+```mermaid
+flowchart TD
+    A[Incoming request] --> B[Acquire semaphore]
+    B --> C{Circuit open?}
+    C -- Yes --> D[Fail fast]
+    C -- No --> E[Send aiohttp request with timeout]
+    E --> F{Success?}
+    F -- Yes --> G[Reset failures]
+    G --> H[Release semaphore]
+    F -- No --> I[Record failure]
+    I --> J{Retry budget left?}
+    J -- Yes --> K[Exponential backoff wait]
+    K --> C
+    J -- No --> L[Trip or keep breaker state]
+    L --> H
+```
+
+## Code Example — An aiohttp Pool Manager with Limits, Backoff, and a Breaker
+
+This example shows a practical pattern you can adapt in a service. It uses an asyncio semaphore for concurrency control, bounded retries with exponential backoff, and a simple circuit breaker. The key is not the exact numbers, but the behavior: cap pressure, fail fast when needed, and retry politely. Notice how timeouts are explicit and session lifecycle is managed to avoid leaks [6][7]. In production, you would also emit metrics for queue depth, breaker state, and retry counts so operators can tune thresholds with evidence [8].
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The big lesson from Uber's incident is simple: clients can DDoS their own dependencies during recovery [1]. So treat connection pooling as a control system, not just a performance trick. Set hard concurrency limits, use jittered exponential backoff, and make circuit breakers a first-class guardrail [3][4]. Keep timeouts strict, reuse connections wisely, and close sessions cleanly on shutdown to prevent leaks [6][7]. If this feels overwhelming, you are not alone—most teams only notice pool math after an outage. Start small: add limits, measure reconnect rates, and test failure scenarios before production does it for you.
+
+---
+
+## Resilient Request Flow
+
+```mermaid
+flowchart TD
+    A[Incoming request] --> B[Acquire semaphore]
+    B --> C{Circuit open?}
+    C -- Yes --> D[Fail fast]
+    C -- No --> E[Send aiohttp request with timeout]
+    E --> F{Success?}
+    F -- Yes --> G[Reset failures]
+    G --> H[Release semaphore]
+    F -- No --> I[Record failure]
+    I --> J{Retry budget left?}
+    J -- Yes --> K[Exponential backoff wait]
+    K --> C
+    J -- No --> L[Trip or keep breaker state]
+    L --> H
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+
+**A:** Implement a connection pool manager for aiohttp using a semaphore to limit concurrent connections, exponential backoff for retrying failed requests, and circuit breaker pattern to gracefully degrade under high load and connection timeouts.
+
+</details>
+
+## Conclusion
+
+When a dependency wobbles, your client decides whether that wobble becomes a storm. Borrow Uber's lesson: limit concurrency, back off with intent, and fail fast when the signs are clear. If you change one thing tomorrow, add visibility and guardrails around reconnect behavior—because the fastest way to survive an outage is to stop helping it spread.
+
+---
+
+## References
+
+1. [Uber incident report](https://valkey.io/blog/managing-connection-storms-in-valkey-at-scale/) — article
+2. [Connection pool](https://en.wikipedia.org/wiki/Connection_pool) — documentation
+3. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — article
+4. [Exponential backoff](https://en.wikipedia.org/wiki/Exponential_backoff) — article
+5. [asyncio synchronization primitives](https://docs.python.org/3/library/asyncio-sync.html) — documentation
+6. [aio-libs/aiohttp](https://github.com/aio-libs/aiohttp) — documentation
+7. [Connection management in HTTP/1.x](https://developer.mozilla.org/en-US/docs/Web/HTTP/Guides/Connection_management_in_HTTP_1.x) — documentation
+8. [Understanding Database Connection Pooling](https://www.digitalocean.com/community/tutorials/understanding-database-connection-pooling) — blog
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

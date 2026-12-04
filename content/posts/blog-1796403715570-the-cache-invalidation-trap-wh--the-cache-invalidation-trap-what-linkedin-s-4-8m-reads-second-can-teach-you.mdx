@@ -1,0 +1,263 @@
+---
+id: blog-1796403715570-the-cache-invalidation-trap-wh
+title: "The Cache Invalidation Trap: What LinkedIn's 4.8M Reads/Second Can Teach You"
+slug: the-cache-invalidation-trap-what-linkedin-s-4-8m-reads-second-can-teach-you
+date: "2026-12-04"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Learn cache invalidation for profile services with LinkedIn's 4.8M reads/sec lesson, Redis vs Memcached trade-offs, and a write-through code example."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: LinkedIn incident report
+    url: "https://www.linkedin.com/blog/engineering/data-management/upscaling-profile-datastore-while-reducing-costs"
+    type: article
+  - title: Cache (computing) — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: documentation
+  - title: Redis — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Memcached — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Caching strategies — Amazon ElastiCache Documentation
+    url: "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html"
+    type: documentation
+  - title: Caching patterns — Database Caching Strategies Using Redis (AWS Whitepaper)
+    url: "https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/caching-patterns.html"
+    type: documentation
+  - title: Redis source repository — GitHub
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Memcached source repository — GitHub
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+At peak, LinkedIn serves more than 4.8 million member-profile reads per second — and over 99% of that traffic is reads, not writes [1]. When its centralized Memcached tier started buckling under cache expansion, node replacements, and painful warm-ups, the team made a bold move: drop the cache entirely after migrating from Oracle to Espresso. It worked... until Espresso's shared components hit scaling limits and storage nodes could no longer be added at will [1]. The comeback came from a disciplined cache invalidation strategy and a new Couchbase cache that delivered a >99% hit rate, cut multi-get P99 latency by 60.73%, and reduced storage nodes by 90% [1]. If a profile cache can make or break a system at that scale, what happens when your own user profile service starts to groan?
+
+---
+
+> ### Real-World Case — LinkedIn
+>
+> LinkedIn serves over 4.8 million member-profile reads per second at peak, and profile traffic is overwhelmingly read-heavy (>99% reads, <1% writes). Its earlier centralized Memcached read cache suffered performance degradation during cache expansion, node replacement, and warm-up, so after moving from Oracle to Espresso the team initially dropped caching entirely—then ran into scaling limits on Espresso's shared components and could no longer just add storage nodes.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Scale profile reads cost-effectively without proportionally adding database capacity, while keeping cached profiles consistent when members update them. The cache had to survive Couchbase failures without falling back to the source of truth, stay available across data centers, bound staleness with TTLs, and resolve race conditions among multiple writers (routers, cache updater, bootstrapper) that could reintroduce stale records. |
+> | **Solution** | LinkedIn added an integrated Couchbase cache tier behind Espresso, choosing Couchbase over Memcached for persistence across restarts, replication for node failures, and dynamic scalability. Espresso routers use a hybrid cache (local OHC for hot keys plus Couchbase). A Cache Updater and Cache Bootstrapper consume Espresso change events from Brooklin CDC streams and upsert into Couchbase. Cache writes are ordered by a System Change Number (SCN) logical timestamp with Last-Writer-Win reconciliation; deletes are stored as tombstones; Couchbase Compare-And-Swap handles concurrent modifications; finite TTLs plus periodic bootstrapping prevent permanent divergence. Applications can set a per-request staleness bound to tune consistency. |
+> | **Outcome** | The Couchbase cache achieved a >99% hit rate. Multi-get P99 latency dropped 60.73% (31.6 ms to 12.41 ms) and P99.9 dropped 63.66% (66.87 ms to 24.3 ms). Espresso storage nodes were reduced by 90%, and LinkedIn conservatively estimated ~10% annual cost savings on servicing member-profile requests—all while sustaining roughly 4.8 million profile reads per second. |
+> | **Lesson** | Memcached is excellent for simple caching but can be a poor fit for a massive, churning profile datastore; LinkedIn's own Memcached experience degraded under expansion and warm-up. When a cache must absorb reads without falling back to the source of truth, you need explicit write ordering (SCN/LWW), TTLs as a backstop, CDC-driven invalidation, and staleness measurement so TTLs can be tuned with confidence rather than guesswork. |
+
+---
+
+## Hook — The Stale Profile Problem Waiting to Happen
+
+Picture a Monday morning deploy: a user updates their display name, refreshes the page, and sees the old name staring back. Five minutes later, support tickets start rolling in. Sound familiar? Caching is supposed to make profile lookups fast, but the moment writes enter the picture, speed and correctness start pulling in opposite directions [2].
+
+Here is the thing though: profile data is the perfect caching candidate. It is read constantly, changed rarely, and expensive to fetch repeatedly from a primary database. The stakes are real — a sloppy invalidation strategy can serve stale data, overload your database during cache misses, or quietly inflate infrastructure costs. The question is not whether to cache profiles, but how to invalidate them without losing your sanity.
+
+## Problem — When Fast Becomes Wrong
+
+The core challenge is simple to state and tricky to solve: when a user updates their profile, every subsequent read must return the new data, no matter which app server handles the request. In a single-node world, deleting a local map entry is enough. In a distributed system, cached copies live across multiple nodes, and each one can become a liar.
+
+**What makes profile cache invalidation hard:**
+- **Staleness windows:** A cache that never invalidates serves fast but wrong data [2].
+- **Thundering herds:** A naive delete-on-update can trigger a stampede of database reads when traffic spikes.
+- **Distributed coordination:** Multiple app servers need to agree that a key is dead.
+- **Trade-off pressure:** More consistency usually means more complexity, latency, or cost.
+
+⚠️ **Watch Out:** "Just set a short TTL" is not a strategy by itself. A 30-second TTL still means 30 seconds of wrong data, and a 1-second TTL can turn your cache into a decorative layer. The real answer is choosing the right invalidation pattern and the right cache technology for the job.
+
+## Real-World Case — LinkedIn
+
+LinkedIn's member-profile datastore is a textbook example of read-heavy pain at massive scale. The system handles roughly 4.8 million member-profile reads per second at peak, with traffic that is >99% reads and 99% | Strong read offload |
+| Multi-get P99 latency | 31.6 ms | 12.41 ms | -60.73% |
+| Multi-get P99.9 latency | 66.87 ms | 24.3 ms | -63.66% |
+| Espresso storage nodes | Baseline | -90% | Massive reduction |
+| Cost impact | Baseline | ~10% annual savings | Conservative estimate |
+
+🔥 **Hot Take:** The biggest win was not "adding a cache." It was designing invalidation and scaling behavior so the cache stayed trustworthy under real production churn [1].
+
+## Deep Dive — Write-Through, TTLs, and the Redis vs. Memcached Choice
+
+Building on LinkedIn's lesson, the safest default for a beginner-friendly profile service is a **write-through** strategy with a **TTL** safety net. In write-through caching, the application writes to the database and the cache as part of the update flow, keeping the cache warm and consistent [5][6]. Pair that with a TTL so orphaned or missed-invalidations eventually self-heal [2].
+
+**A practical invalidation playbook:**
+- **On read (cache-aside):** Check cache first; on miss, load from DB, then populate cache with a TTL [5].
+- **On update (write-through):** Write DB first, delete the old key, then write the fresh profile to cache.
+- **Add TTL:** Use 5–30 minutes for profiles to bound staleness and control memory.
+- **Broadcast invalidation:** In multi-node setups, publish an invalidation event so other nodes drop stale entries.
+
+But which cache engine should you pick? This is where trade-offs get real.
+
+| Dimension | Redis | Memcached |
+|---|---|---|
+| Data structures | Rich (strings, hashes, sets, etc.) [3][7] | Simple key-value blobs [4][8] |
+| Distributed invalidation | Built-in Pub/Sub and keyspace patterns [3] | No native pub/sub; manual coordination |
+| Persistence | Optional persistence and durability features [3] | In-memory only, no persistence [4] |
+| Memory overhead | Higher, more features | Lower, leaner for pure caching [4] |
+| Scaling model | Powerful but more to operate | Simple horizontal scaling for basic caching |
+| Best fit | Complex invalidation, shared state, richer patterns | Simple, ephemeral, high-throughput caching |
+
+💡 **Insight:** Redis is often the better fit when cache invalidation must propagate across services, because Pub/Sub gives you a built-in broadcast primitive [3]. Memcached shines when the goal is brutally simple, fast ephemeral caching and you are comfortable owning invalidation logic yourself [4][8].
+
+However, no tool fixes a bad pattern. A Redis cluster with no invalidation discipline will still serve stale profiles confidently.
+
+## Workflow — The Read/Write Path That Keeps Profiles Fresh
+
+This leads to a concrete workflow you can apply tomorrow. The goal is to make the database the source of truth while letting the cache absorb most reads. The diagram below shows the two paths: a cache-aside read path and a write-through update path with distributed invalidation.
+
+```mermaid
+flowchart TD
+    A[Client requests profile] --> B{Cache hit?}
+    B -->|Yes| C[Return cached profile]
+    B -->|No| D[Read profile from DB]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write new profile to DB]
+    G --> H[Delete cache key]
+    H --> I[Set fresh profile in cache]
+    I --> J[Publish invalidation event]
+    J --> K[Other app nodes evict local/stale entries]
+    K --> L[Next read fetches fresh data]
+```
+
+**Step-by-step flow:**
+1. **Read path:** Look up `profile:{user_id}` in cache. On a hit, return immediately. On a miss, read the DB, then set the value with a TTL (for example, 900 seconds) [5].
+2. **Write path:** Persist the update to the DB first. The database remains the source of truth.
+3. **Invalidate:** Delete the cache key right after the DB write to prevent stale reads during the race window.
+4. **Repopulate:** Write the new profile back to cache (write-through) so the next read is fast [6].
+5. **Broadcast:** Publish an invalidation message so other nodes can drop any local copies or warm caches consistently [3].
+6. **Observe:** Track hit rate, miss rate, eviction count, and P99 latency. LinkedIn's >99% hit rate is the kind of signal that proves the strategy is working [1].
+
+🎯 **Key Point:** Deleting the key before (or alongside) repopulation closes the staleness window. The TTL is your seatbelt, not your steering wheel.
+
+## Code Example — A Small Profile Cache That Acts Like a Big One
+
+The following Python example shows a minimal, production-shaped pattern: cache-aside on reads, write-through on updates, TTL-based expiration, and a Redis Pub/Sub invalidation message for other nodes. It keeps the logic explicit so you can reason about every step.
+
+```python
+import json
+import time
+from typing import Optional
+
+import redis
+
+# Connect to Redis (use connection pooling in production)
+cache = redis.Redis(host="localhost", port=6379, decode_responses=True)
+db = {}  # Placeholder for your real database
+
+PROFILE_TTL_SECONDS = 900  # 15 minutes: balances freshness and hit rate
+
+def get_profile(user_id: str) -> Optional[dict]:
+    """Cache-aside read: check cache first, then fall back to DB."""
+    key = f"profile:{user_id}"
+    cached = cache.get(key)  # O(1) lookup
+    if cached:
+        return json.loads(cached)  # Cache hit
+
+    profile = db.get(user_id)  # Cache miss: read from source of truth
+    if profile is None:
+        return None
+
+    # Populate cache with TTL so stale data eventually expires
+    cache.setex(key, PROFILE_TTL_SECONDS, json.dumps(profile))
+    return profile
+
+def update_profile(user_id: str, new_data: dict) -> dict:
+    """Write-through update: keep DB and cache consistent."""
+    key = f"profile:{user_id}"
+
+    # 1) Write to the database first (source of truth)
+    db[user_id] = {**db.get(user_id, {}), **new_data, "updated_at": time.time()}
+
+    # 2) Invalidate old cache entry to avoid serving stale data
+    cache.delete(key)
+
+    # 3) Write fresh value to cache (write-through)
+    cache.setex(key, PROFILE_TTL_SECONDS, json.dumps(db[user_id]))
+
+    # 4) Notify other app nodes to drop their local/near caches
+    cache.publish("profile:invalidations", key)
+    return db[user_id]
+```
+
+**How it works, line by line:**
+- `PROFILE_TTL_SECONDS = 900` sets a 15-minute safety net so stale entries cannot live forever [2].
+- `get_profile()` implements cache-aside: it returns cached data on a hit, otherwise reads the DB and fills the cache with `setex` (set + TTL) [5].
+- `update_profile()` writes the DB first, making the database the source of truth before touching cache state.
+- `cache.delete(key)` removes the stale entry immediately, closing the window where old data could be served.
+- The second `setex()` warms the cache with the fresh profile so the next read is fast (write-through behavior) [6].
+- `cache.publish(...)` broadcasts an invalidation signal. Other nodes can subscribe and evict local copies, a pattern that fits naturally with Redis Pub/Sub [3][7].
+
+⚠️ **Watch Out:** In production, add retries, error handling, and metrics around cache failures. If the cache is down, the app should fall back to the DB gracefully rather than fail the request.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+LinkedIn's story circles back to a simple truth: caching is easy until the first update ships. The teams that win treat invalidation as a first-class design decision, not an afterthought [1][2].
+
+**Key takeaways to carry into your next design review:**
+- **Pick a pattern, not a hope:** Use cache-aside for reads and write-through for updates, then backstop with TTLs [5][6].
+- **Delete on write:** Invalidating the key on update is the cheapest correctness upgrade you can make.
+- **Choose tech by invalidation needs:** Pick Redis when you need Pub/Sub, richer data structures, or durability options; pick Memcached when you want a lean, simple, in-memory cache and can handle coordination yourself [3][4][7][8].
+- **Measure what matters:** Track hit rate, P99/P99.9 latency, and node count. If hit rate drops or latency climbs during node churn, your cache design is telling you something.
+- **Plan for failure:** Cache misses and cache outages will happen. Make the DB path survivable.
+
+If your profile service had to handle 10x traffic tomorrow, would your invalidation strategy keep data fresh — or just keep it fast? That answer is the difference between a cache that saves your system and one that quietly lies to your users.
+
+---
+
+## Profile Cache Read/Write Flow
+
+```mermaid
+flowchart TD
+    A[Client requests profile] --> B{Cache hit?}
+    B -->|Yes| C[Return cached profile]
+    B -->|No| D[Read profile from DB]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write new profile to DB]
+    G --> H[Delete cache key]
+    H --> I[Set fresh profile in cache]
+    I --> J[Publish invalidation event]
+    J --> K[Other app nodes evict local/stale entries]
+    K --> L[Next read fetches fresh data]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+LinkedIn's profile cache comeback proves the point: speed only matters when the data is right. Start with cache-aside reads, write-through updates, key deletion on every profile change, and a TTL that limits blast radius. Then pick Redis or Memcached based on how much invalidation complexity you need to handle. The next time a profile update ships, check one thing first: can every node forget the old value fast enough?
+
+---
+
+## References
+
+1. [LinkedIn incident report](https://www.linkedin.com/blog/engineering/data-management/upscaling-profile-datastore-while-reducing-costs) — article
+2. [Cache (computing) — Wikipedia](https://en.wikipedia.org/wiki/Cache_(computing)) — documentation
+3. [Redis — Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+4. [Memcached — Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+5. [Caching strategies — Amazon ElastiCache Documentation](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html) — documentation
+6. [Caching patterns — Database Caching Strategies Using Redis (AWS Whitepaper)](https://docs.aws.amazon.com/whitepapers/latest/database-caching-strategies-using-redis/caching-patterns.html) — documentation
+7. [Redis source repository — GitHub](https://github.com/redis/redis) — documentation
+8. [Memcached source repository — GitHub](https://github.com/memcached/memcached) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
