@@ -1,0 +1,213 @@
+---
+id: blog-1796490304756-the-150-millisecond-global-era
+title: "The 150-Millisecond Global Erase: How Fastly Rewrote the Rules of CDN Cache Purging"
+slug: the-150-millisecond-global-erase-how-fastly-rewrote-the-rules-of-cdn-cache-purgi
+date: "2026-12-05"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: intermediate
+tags: ["edge", "caching", "purging"]
+description: "Fastly clears content worldwide in ~150ms. Learn to design a multi-region CDN purge system that holds a 5-second SLA at 10,000 concurrent invalidations/sec."
+question: "How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?"
+sources:
+  - title: Fastly incident report
+    url: "https://www.fastly.com/blog/over-a-decade-later-evolution-of-instant-purge"
+    type: article
+  - title: Content delivery network (Wikipedia)
+    url: "https://en.wikipedia.org/wiki/Content_delivery_network"
+    type: article
+  - title: Cache invalidation (Wikipedia)
+    url: "https://en.wikipedia.org/wiki/Cache_invalidation"
+    type: article
+  - title: Amazon CloudFront invalidation documentation
+    url: "https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html"
+    type: documentation
+  - title: Cloudflare purge cache documentation
+    url: "https://developers.cloudflare.com/cache/how-to/purge-cache/"
+    type: documentation
+  - title: HTTP caching (MDN Web Docs)
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    type: documentation
+  - title: Redis Streams documentation
+    url: "https://redis.io/docs/latest/develop/data-types/streams/"
+    type: documentation
+  - title: "RFC 9111: HTTP Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc9111"
+    type: documentation
+  - title: Exponential backoff (Wikipedia)
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: article
+  - title: Circuit breaker design pattern (Wikipedia)
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: article
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | system-design | edge, caching, purging |
+
+It was a routine Thursday when a breaking-news alert hit the wire and millions of readers refreshed their feeds at once. Behind that refresh sat one of the hardest problems in distributed systems: making stale content vanish from thousands of edge servers across the planet, fast. Fastly has wrestled with this exact challenge since 2011, and its purge system — codenamed Powderhorn — now clears content worldwide in about 150 milliseconds, almost always under 250ms [1]. Here is how that journey unfolded, and how you can design a multi-region purging system that holds a five-second SLA while absorbing 10,000 invalidations per second.
+
+---
+
+> ### Real-World Case — Fastly
+>
+> Since 2011, Fastly has operated a global CDN where customers need to invalidate cached content worldwide the instant it changes — for breaking news, live sports, e-commerce price drops, and feature flags. As the network grew, its purge system (codenamed Powderhorn) faced a constant tradeoff between latency, reliability, and scale, and a 'fake' batch-purge mechanism was flooding servers and waking engineers at night with alerts.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Deliver cache invalidation to every edge server across the globe simultaneously, with no central point of failure, surviving packet loss and network partitions — while scaling to extremely high purge throughput. Traditional centralized queues added latency and became a single point of failure during outages. |
+> | **Solution** | Fastly chose a counterintuitive decentralized design instead of a central invalidation queue: when any cache server receives a purge, it immediately broadcasts the message to all other servers over UDP using the Bimodal Multicast algorithm. Crucially, they require no acknowledgments (cutting latency roughly in half) and broadcast everywhere rather than mapping content location. They also re-engineered 'batch' purging so batches are handled as truly batched operations instead of being sliced into individual purges that flooded the system. |
+> | **Outcome** | Purges begin within ~5ms and complete globally in ~150ms (almost always under 250ms), a single-digit-millisecond-per-hop result bounded only by the speed of light (~65ms theoretical floor). After the true batch-purging fix, Fastly reports confidence to scale to hundreds of thousands of purges per second, with a stated goal of millions per second. |
+> | **Lesson** | For sub-second global invalidation, decentralization and optimistic broadcast beat a centralized queue-with-acks: skipping acknowledgment and over-broadcasting simplifies the system and wins on both latency and resilience. The 'obvious' central-queue architecture described in most system-design answers is actually the slower, more fragile choice at planetary scale. |
+
+---
+
+## Hook — When the Pager Goes Off at 3 A.M.
+
+You know the feeling. It is 3 a.m., your phone buzzes, and a dashboard is bleeding red because customers are still seeing yesterday's prices on a product page you fixed hours ago. The data is correct in the origin database. The CDN, however, is cheerfully serving a stale copy from an edge node three time zones away.
+
+Every second that stale page stays live is a second of lost trust. For a newsroom covering a live event or a retailer running a flash sale, it is money evaporating in real time. Cache purging sounds like a boring plumbing detail until it becomes the only thing standing between your users and the truth.
+
+Here is the twist that catches most teams off guard: the harder you push for instant global erasure, the more fragile the system becomes. Purge too aggressively and you hammer your CDN provider's API into rate-limit oblivion. Purge too lazily and you violate the one promise your customers care about — that content is always fresh. That tension is the whole story.
+
+## Problem — The Impossible Triangle of Purging
+
+Picture a global content delivery network as a thousand copies of your website scattered across the world [2]. A content delivery network caches responses close to users so that requests never have to cross an ocean. The upside is enormous: lower latency, less origin load, cheaper bandwidth. The downside arrives the moment content changes, because now you have a thousand copies to correct simultaneously.
+
+Your requirements sound reasonable on paper until you stack them together:
+
+- **Latency:** content must be purged everywhere in under five seconds.
+- **Throughput:** the system must survive 10,000 concurrent invalidations per second.
+- **Consistency:** every region must eventually agree, with strong guarantees where possible.
+- **Availability:** 99.99% uptime, because a broken purge path means stale content for everyone.
+
+This is the classic impossible triangle. You can optimize any two, but the third always fights back. Low latency plus high throughput means batching — but batching means a window where some regions still serve stale data. Strong consistency across regions means coordination — but coordination adds latency and failure modes. Many developers assume a short TTL solves everything, until they learn that a two-second TTL still leaves a two-second hole where a stale price or a retracted headline stays visible.
+
+So the real question is not whether you can purge. It is whether you can purge predictably, under load, while the pager is screaming. That is exactly where the story gets interesting.
+
+## Real-World Case — Fastly and the Fake Batch That Woke Engineers
+
+Since 2011, Fastly has operated a global CDN where customers need to invalidate cached content worldwide the instant it changes — for breaking news, live sports, e-commerce price drops, and feature flags [1]. As the network grew, its purge system, codenamed Powderhorn, faced a constant tradeoff between latency, reliability, and scale.
+
+Then came the plot twist. The team built what looked like a batch-purge mechanism, but it was not really batching. Instead of collapsing thousands of purge requests into a single efficient operation, the fake batch was flooding backend servers with work and waking engineers at night with a stream of alerts. The system appeared to scale on paper while quietly melting in production.
+
+Once the team replaced it with a true batch-purging design, the numbers became genuinely remarkable. Purges now begin within roughly 5ms and complete globally in about 150ms, almost always under 250ms [1]. That is a single-digit-millisecond-per-hop result bounded only by the speed of light, whose theoretical floor is around 65ms. After the fix, Fastly reports confidence to scale to hundreds of thousands of purges per second, with a stated goal of millions per second [1].
+
+⚠️ **Watch Out:** The most dangerous bug is the one that looks efficient in a dashboard. A batch that does not actually batch will pass every smoke test and fail every Friday night.
+
+## Deep Dive — Tags, TTLs, and the Speed of Light
+
+Building on that lesson, the technical heart of fast purging comes down to what you invalidate and how you group it. Purging individual URLs is precise but expensive — a single product page can spawn hundreds of derived URLs for filters, currencies, and personalization. Tag-based purging flips the model: you attach lightweight tags to cached objects and expire every object sharing a tag with one call. Cache invalidation is famously hard precisely because many keys point at the same underlying truth [3].
+
+Here is the tradeoff table that most interviews never show you:
+
+| Strategy | Propagation Speed | Cost | Reliability |
+|---|---|---|---|
+| Short TTL only | Slow (up to TTL) | Low | High |
+| Hard purge per request | Instant | Very high | Fragile |
+| Tag-based batch purge | Near-instant | Low | High |
+
+The third row is the sweet spot, and it is why providers expose both URL purges and tag or wildcard purges [4][5]. A two-second TTL on dynamic content combined with `Cache-Control: max-age=2, must-revalidate` gives you a safety net, but the net alone is not a strategy [6]. TTLs are eventual; active purging is intentional.
+
+💡 **Insight:** Think of TTL as the floor and purging as the ceiling. TTL guarantees stale data eventually disappears even if a purge fails. Purging guarantees it disappears now. You want both, layered.
+
+There is also a physical limit nobody can optimize away. Light travels through fiber at roughly two-thirds of c in vacuum, so a round-the-world hop costs tens of milliseconds before any software runs [1]. Fastly's ~65ms theoretical floor is physics, not engineering. That single fact should reframe your entire SLA: you are not fighting your code, you are budgeting against the planet.
+
+🔥 **Hot Take:** If your five-second SLA feels tight, it is because you are treating it as one number. Break it into per-hop budgets and the problem becomes tractable — 5ms to enqueue, 50–150ms per region, and the rest as retry headroom.
+
+## Workflow — From Content Change to Global Erase
+
+This leads to the operational flow that turns the theory into something you can actually run. The diagram below tells the visual story of a purge traveling from an origin change to every edge.
+
+The journey looks like this:
+
+1. **Detect the change.** A CMS publish, a price update, or a feature-flag flip emits an event containing the affected tags or URLs.
+2. **Enqueue durably.** The event lands in a distributed queue — Redis Streams with consumer groups is a proven choice because it supports replay and acknowledgement [7].
+3. **Route by region.** A coordinator splits work so only affected regions are purged, avoiding needless global churn.
+4. **Batch aggressively.** Group up to ~100 keys per provider API call to cut cost and request volume dramatically.
+5. **Fan out in parallel.** Fire every region simultaneously so total latency equals the slowest region, not the sum of all regions.
+6. **Confirm or replay.** Successful regions acknowledge; failures flow to a dead-letter queue for reconciliation rather than disappearing.
+
+A note on correctness: HTTP caching semantics are defined in RFC 9111, and respecting those rules — stale-while-revalidate, must-revalidate, and explicit freshness — keeps your purge behavior predictable across providers [8]. The diagram in the JSON below captures the queue, the regional coordinators, the provider APIs, the dead-letter path, and the feedback loop that closes the circuit.
+
+## Code Example — Wiring It Together in JavaScript
+
+Now for the part that pays the bills. The code below is a production-shaped purge coordinator: it batches keys, fans out to multiple regions in parallel, enforces a hard five-second deadline, retries with exponential backoff and jitter, and routes failures to a dead-letter queue instead of silently dropping them.
+
+Pay attention to three design decisions. First, the deadline is computed once at the start, so retries in one region cannot starve the global budget. Second, jitter is added to backoff, because synchronized retries are how you turn a blip into a thundering herd [9]. Third, failures are never swallowed — a purge that fails quietly is worse than one that fails loudly, because stale content keeps serving while everyone assumes it is gone. The full implementation and a line-by-line walkthrough live in the `codeExample` field below.
+
+## Lessons Learned — What Survives Contact With Production
+
+Here is the thing though: the architecture is the easy part. The lessons that actually separate a working purge system from a 3 a.m. disaster are operational.
+
+- **Fake batching is the silent killer.** If your batch does not collapse work into fewer backend operations, it is just a load generator with good branding. Verify batch behavior under real traffic [1].
+- **Budget the speed of light.** Treat ~65ms per global hop as a fixed tax and design your SLA around physics, not optimism [1].
+- **Layer TTL and purging.** TTL is your safety net; purging is your intent. Use both [6][8].
+- **Add a circuit breaker.** After a handful of consecutive failures, fail fast and protect the provider instead of piling on retries [10].
+- **Use exponential backoff with jitter.** It prevents retry storms and keeps you inside the SLA window [9].
+- **Never drop a failed purge.** Push it to a dead-letter queue and reconcile; silent failures become stale content that outlives your incident.
+
+🎯 **Key Point:** The goal is not zero failures. The goal is that every failure is visible, bounded, and recoverable within the propagation budget.
+
+Battle scars worth memorizing: teams purge per region serially and wonder why latency adds up; they set a two-second TTL and assume it replaces a purge strategy; they forget rate limits and discover them at peak. Each of these is avoidable with the patterns above.
+
+This brings the journey full circle. Fastly spent over a decade turning a noisy, fake-batch purge system into one that erases content globally in roughly 150ms [1]. You do not need a decade — you need the right primitives: durable queues, tag-based batching, parallel regional fan-out, honest deadlines, and a safety net underneath it all.
+
+---
+
+## Global Purge Architecture
+
+```mermaid
+flowchart TD
+    A[Origin / CMS Change] -->|Emit tag or URL event| B[API Gateway]
+    B --> C{Invalidation Router}
+    C -->|Only affected regions| D[Redis Streams Queue]
+    D --> E[Regional Coordinator - US]
+    D --> F[Regional Coordinator - EU]
+    D --> G[Regional Coordinator - APAC]
+    E --> H[Cloudflare Batch Purge API]
+    E --> I[AWS CloudFront Invalidation API]
+    F --> H
+    F --> I
+    G --> H
+    G --> I
+    H --> J[Edge PoPs Worldwide]
+    I --> J
+    J --> K[Fresh content served < 5s]
+    D -.->|Failed purges| L[Dead Letter Queue]
+    L --> M[Reconciliation and Replay]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?
+
+**A:** Implement Cloudflare API + AWS CloudFront with distributed invalidation queue, edge compute coordination, and 2-second TTL. Use batch invalidation, exponential backoff, and regional cache headers for 5-second SLA.
+
+</details>
+
+## Conclusion
+
+The moral of the story is simple and slightly uncomfortable: fast global purging is a physics problem wearing an engineering costume. Fastly proved that with the right primitives — real batching, durable queues, parallel regional fan-out, and honest deadlines — you can erase content worldwide in roughly 150ms and scale toward millions of purges per second [1]. Tomorrow, look at your own purge path and ask two questions. Does the batch actually batch? And does every failure have somewhere to go besides the void? Fix those two things and the 3 a.m. pager grows a lot quieter. The one insight worth sharing with your team: TTL is your safety net, but intentional purging is your promise.
+
+---
+
+## References
+
+1. [Fastly incident report](https://www.fastly.com/blog/over-a-decade-later-evolution-of-instant-purge) — article
+2. [Content delivery network (Wikipedia)](https://en.wikipedia.org/wiki/Content_delivery_network) — article
+3. [Cache invalidation (Wikipedia)](https://en.wikipedia.org/wiki/Cache_invalidation) — article
+4. [Amazon CloudFront invalidation documentation](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html) — documentation
+5. [Cloudflare purge cache documentation](https://developers.cloudflare.com/cache/how-to/purge-cache/) — documentation
+6. [HTTP caching (MDN Web Docs)](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — documentation
+7. [Redis Streams documentation](https://redis.io/docs/latest/develop/data-types/streams/) — documentation
+8. [RFC 9111: HTTP Caching](https://datatracker.ietf.org/doc/html/rfc9111) — documentation
+9. [Exponential backoff (Wikipedia)](https://en.wikipedia.org/wiki/Exponential_backoff) — article
+10. [Circuit breaker design pattern (Wikipedia)](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — article
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

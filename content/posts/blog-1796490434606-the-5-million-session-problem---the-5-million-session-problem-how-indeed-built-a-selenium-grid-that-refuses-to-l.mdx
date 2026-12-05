@@ -1,0 +1,214 @@
+---
+id: blog-1796490434606-the-5-million-session-problem-
+title: "The 5 Million Session Problem: How Indeed Built a Selenium Grid That Refuses to Leak"
+slug: the-5-million-session-problem-how-indeed-built-a-selenium-grid-that-refuses-to-l
+date: "2026-12-05"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "How Indeed ran 5M+ Selenium sessions in production, and the architecture that stops memory leaks, isolates failing nodes, and survives multi-region outages."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Indeed incident report
+    url: "https://confengine.com/conferences/selenium-conf-2016/proposal/2527/how-indeed-used-selenium-to-submit-job-applications"
+    type: article
+  - title: Selenium Grid documentation
+    url: "https://www.selenium.dev/documentation/grid/"
+    type: documentation
+  - title: Kubernetes StatefulSets
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+  - title: Kubernetes Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Kubernetes Pod Disruption Budgets
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/disruptions/"
+    type: documentation
+  - title: "Configure Liveness, Readiness and Startup Probes"
+    url: "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/"
+    type: documentation
+  - title: Prometheus overview
+    url: "https://prometheus.io/docs/introduction/overview/"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: article
+  - title: Redis
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: article
+  - title: High availability
+    url: "https://en.wikipedia.org/wiki/High_availability"
+    type: article
+  - title: Redis EXPIRE command
+    url: "https://redis.io/docs/latest/commands/expire/"
+    type: documentation
+  - title: Kubernetes Nodes
+    url: "https://kubernetes.io/docs/concepts/architecture/nodes/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+It is midnight, and a job seeker clicks submit on an application for a warehouse role. Behind that click, a headless browser on Indeed's infrastructure spins up, navigates a third-party employer site, fills in fields, and confirms the submission. Over roughly 1.5 years, Indeed's Selenium Grid created more than 5 million browser sessions this way, and the team had to make every one of them start, report, and die cleanly across multiple data centers [1]. The hard part was never launching browsers — it was guaranteeing they disappear before they quietly eat the cluster alive.
+
+---
+
+> ### Real-World Case — Indeed
+>
+> Indeed doesn't just test web pages with Selenium — it uses browser automation to actually submit job applications on behalf of job seekers across thousands of employer sites. As usage grew, they needed a Selenium Grid that could create, track, and clean up millions of browser sessions reliably, with no single point of failure, while dealing with node capacity exhaustion and memory leaks.
+>
+> | | |
+> |---|---|
+> | **Challenge** | SeleniumHQ's out-of-the-box Grid failed to meet their production requirements: the Hub was a single point of failure, nodes leaked memory and sessions were not reliably returned to the pool, unhealthy nodes kept receiving traffic, and capacity exhaustion caused sessions to fail at scale. They needed a self-healing, observable Grid architecture rather than a testing-only setup. |
+> | **Solution** | They designed a custom Selenium Grid architecture on top of the RemoteWebDriver protocol, adding Hub-layer redundancy to eliminate the single point of failure, auto-scaling of nodes, health monitoring to detect and evict unhealthy nodes, explicit strategies for returning/orphaning sessions, and memory-leak mitigation on Grid nodes. They iterated on this architecture over months in production. |
+> | **Outcome** | Over roughly 1.5 years of production operation the Grid created 5M+ browser sessions, and the team measurably reduced session failure rates while documenting the remaining unsolved problems. The lessons came directly from running a Grid far beyond typical test-suite scale. |
+> | **Lesson** | At high session volume, the hard problem isn't launching browsers — it's the session lifecycle: detecting unhealthy nodes fast, guaranteeing sessions are returned, and containing memory leaks before they take down nodes. Building those reliability mechanisms into the Grid itself matters more than raw node count. |
+
+---
+
+## Hook — It Was Never Just a Test Suite
+
+Picture a job seeker on a laptop at midnight, hitting submit on an application for a warehouse role. Behind that click, a headless browser spins up, navigates a third-party employer site, fills fields, and clicks through a confirmation flow. Indeed does this millions of times, and every browser session is a small promise that someone's livelihood is being handled correctly [1].
+
+When a session leaks, that promise breaks silently. There is no stack trace in a user's inbox, no red dashboard tile by default — just a Chrome process holding memory, a temp profile that never gets deleted, and a cluster that gets a little slower every hour. At 10,000 concurrent sessions, quiet breakage becomes the entire job.
+
+So here is the question that should make any engineer sit up: what does it take to run a browser grid at production scale without becoming a memory-leak factory?
+
+## Problem — When 10,000 Browsers Become 10,000 Leaks
+
+In a CI pipeline, a leaked browser costs a few megabytes and a flaky build. In production automation, it costs a job application. The challenge is not starting browsers; any developer can do that in an afternoon. The challenge is ending them deterministically, at scale, across regions, while part of the system is already on fire.
+
+The math escalates quickly. At 10,000 concurrent sessions and roughly 50 sessions per node, you need at least 200 nodes before redundancy [2]. Give each node 2GB of RAM and 1 CPU, add a 30% buffer, and you are provisioning around 520GB of cluster memory. Now replicate that across three availability zones, add Redis, monitoring, and control-plane overhead, and the bill — and the failure surface — grows fast.
+
+Availability targets deserve similar honesty. 99.9% uptime sounds generous until you translate it: roughly 43 minutes of downtime per month [10]. A single central hub is a single point of failure. A node that runs out of memory is a slow-motion outage that looks like a latency blip until it looks like a page of alerts.
+
+And here is the nuance many teams miss: browser memory does not leak in one dramatic spike. It leaks in temp profiles, shared-memory segments, zombie child processes, and driver logs. You cannot fix that with a bigger node. You have to design for forgetting.
+
+## Real-World Case — Indeed's Production Browser Grid
+
+Indeed did not use Selenium to check whether a button was blue. It used browser automation to submit job applications on behalf of job seekers across thousands of employer sites [1]. That distinction changes everything: the workload was production traffic, not a nightly test run.
+
+The numbers tell the story. Over roughly 1.5 years of operation, the Grid created more than 5 million browser sessions. The team built mechanisms to create, track, and clean up those sessions reliably, removed single points of failure, and measured session failure rates as a first-class metric. They also documented what remained unsolved — node capacity exhaustion and memory leaks among them [1].
+
+That last part is the most useful artifact. A conference talk about a system that works is nice; a talk about a system that works and still has sharp edges is a survival guide. The Indeed experience showed that at this scale, session lifecycle management is not a background chore. It is the architecture.
+
+## Deep Dive — The Architecture of Forgetting
+
+The foundational pattern is hub-and-node: a central hub receives session requests and routes them to browser nodes, while Kubernetes StatefulSets give each node a stable identity and predictable storage [2][3]. StatefulSets matter here because browser nodes are pets in one specific way — you need to know exactly which one failed and drain it without confusing it for another.
+
+Session state lives in Redis with TTL-based expiration [9][11]. Every session gets a key, metadata, and a hard expiry. While the node is healthy, a sidecar refreshes the TTL. When the node dies, the refresh stops, the key expires, and the orphan cleans itself up. That is the counterintuitive part: the safest cleanup mechanism is often no cleanup code at all, just a lease that nobody can renew.
+
+Resource allocation is equally deliberate. Each browser pod gets explicit CPU and memory limits, and horizontal pod autoscaling reacts to queue depth rather than CPU alone, because a browser waiting on a slow employer site is not CPU-busy [4]. Health checks probe a status endpoint every 10 seconds, and three consecutive failures isolate the node through a circuit breaker pattern so a bad node stops receiving work [6][8].
+
+Multi-region resilience adds two more layers. Pod Disruption Budgets keep at least 85% of capacity available during voluntary disruptions, and leader election prevents split-brain routing when a network partition hides one hub from another [5]. Rolling updates are canaried so a bad browser image hits a slice of traffic, not the whole grid.
+
+| Concern | Naive approach | Production approach | Real trade-off |
+| --- | --- | --- | --- |
+| Session cleanup | Cron that kills old processes | Redis TTL plus sidecar reaper | Eventual consistency, but self-healing |
+| Scaling | Static node pool | HPA on queue depth | Faster reaction, noisier cost curve |
+| Failure isolation | Restart the whole hub | Circuit breaker per node | More moving parts, smaller blast radius |
+| Multi-region | One giant cluster | Regional hubs with routed sessions | Data locality versus operational complexity |
+
+Prometheus and Grafana close the loop by turning memory trends and session durations into signals instead of surprises [7]. Alerts at 80% memory trigger a drain, not a panic kill, because killing a node mid-session is how you turn a leak into a failed application.
+
+## Workflow — From Click to Clean Teardown
+
+Here is the journey a single session takes through the grid, shown in the Multi-Region Selenium Grid Architecture diagram.
+
+1. A regional load balancer sends the request to the nearest healthy hub, keeping P99 session initiation under roughly 2 seconds.
+2. The hub writes a session record to Redis with a TTL, marking it pending [11].
+3. The scheduler places a browser pod on a node pool with available capacity and matching capabilities.
+4. A sidecar begins heartbeating and refreshes the TTL only while the browser is healthy.
+5. Prometheus scrapes memory, duration, and failure metrics from every pod and node [7].
+6. When memory crosses 80%, the node is drained gracefully instead of killed abruptly.
+7. After three failed health probes, the circuit breaker isolates the node for a recovery window [6][8].
+8. A reaper scans for pending or orphaned sessions every five minutes and deletes the leftovers.
+
+The diagram below turns those steps into a picture: regional entry, a leader-elected hub pair, Redis as the source of truth, and node pools spread across three zones with monitoring feeding back into the control loop.
+
+## Code Example — A Session Lifecycle Manager That Cleans Up After Itself
+
+The code below models the core of the solution as a small Python class. It creates sessions with a hard TTL, refreshes that TTL only on a valid heartbeat, isolates nodes after repeated failures, and reaps sessions that never left the pending state.
+
+Notice the design choice that matters most: cleanup is a consequence of the lease expiring, not a heroic background job that has to find every mess. The reaper is a safety net for the pending case, while Redis expiry handles the common case. That split is what keeps the system honest when a node disappears without saying goodbye.
+
+## Lessons Learned — Design for Forgetting, Not Just Running
+
+The Indeed story leaves a set of lessons that apply far beyond Selenium. At production scale, lifecycle management is the feature.
+
+- **Make orphans self-expire.** A TTL-backed lease beats a cleanup script that has to guess whether a session is dead. If nobody renews it, it is gone.
+- **Separate liveness from freshness.** A node can be alive and still unable to serve sessions. Health checks and heartbeats answer different questions [6].
+- **Isolate, do not amputate.** Circuit breakers and cordoning shrink the blast radius; restarting the whole hub turns a bad node into an outage [8].
+- **Budget disruption explicitly.** PDBs and multi-AZ placement turn availability targets into constraints the scheduler enforces [5].
+- **Watch the boring metrics.** Memory slope, session duration, and queue depth predict incidents better than any single error spike [7].
+
+Battle scars worth avoiding: do not autoscale on CPU alone when browsers spend their lives waiting on networks; do not let a single Redis instance become the new single point of failure; and do not treat a green dashboard as proof that sessions are ending cleanly.
+
+💡 Insight: the most reliable cleanup code is often the code you never have to run.
+
+⚠️ Watch Out: sidecars that refresh TTLs unconditionally will happily keep dead sessions alive forever.
+
+🔥 Hot Take: if your browser grid has never leaked a session, you probably are not running enough of them.
+
+---
+
+## Multi-Region Selenium Grid Architecture
+
+```mermaid
+flowchart TD
+    A[Regional Load Balancer] --> B[Grid Hub - Leader]
+    A --> C[Grid Hub - Standby]
+    B --> D[(Redis Session Store - TTL)]
+    B --> E[Session Queue]
+    E --> F[Node Pool AZ-1]
+    E --> G[Node Pool AZ-2]
+    E --> H[Node Pool AZ-3]
+    F --> I[Browser Pod + Cleanup Sidecar]
+    G --> I
+    H --> I
+    I --> J[Prometheus Metrics]
+    B --> J
+    J --> K[Grafana Alerts]
+    K --> B
+    B --> L[Circuit Breaker]
+    L --> F
+    B --> M[Pod Disruption Budget]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+The job seeker at midnight does not care about your TTL policy, your circuit breaker, or your autoscaler. They care that the application went through. That is exactly why lifecycle management deserves to be treated as architecture rather than housekeeping: every expired lease, every drained node, and every isolated failure is a promise kept. Start tomorrow by making one thing true — no session should outlive a heartbeat by more than your TTL — and build outward from there. The memorable takeaway is simple: the best browser grid is not the one that runs the most sessions, but the one that can prove every session ended.
+
+---
+
+## References
+
+1. [Indeed incident report](https://confengine.com/conferences/selenium-conf-2016/proposal/2527/how-indeed-used-selenium-to-submit-job-applications) — article
+2. [Selenium Grid documentation](https://www.selenium.dev/documentation/grid/) — documentation
+3. [Kubernetes StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+4. [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+5. [Kubernetes Pod Disruption Budgets](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) — documentation
+6. [Configure Liveness, Readiness and Startup Probes](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) — documentation
+7. [Prometheus overview](https://prometheus.io/docs/introduction/overview/) — documentation
+8. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — article
+9. [Redis](https://en.wikipedia.org/wiki/Redis) — article
+10. [High availability](https://en.wikipedia.org/wiki/High_availability) — article
+11. [Redis EXPIRE command](https://redis.io/docs/latest/commands/expire/) — documentation
+12. [Kubernetes Nodes](https://kubernetes.io/docs/concepts/architecture/nodes/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

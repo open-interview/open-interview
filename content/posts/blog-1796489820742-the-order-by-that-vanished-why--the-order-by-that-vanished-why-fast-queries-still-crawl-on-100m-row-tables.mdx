@@ -1,0 +1,183 @@
+---
+id: blog-1796489820742-the-order-by-that-vanished-why
+title: "The ORDER BY That Vanished: Why Fast Queries Still Crawl on 100M-Row Tables"
+slug: the-order-by-that-vanished-why-fast-queries-still-crawl-on-100m-row-tables
+date: "2026-12-05"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "GitLab slashed a 1.8-second audit query to 2 ms. Learn how to read EXPLAIN plans, verify partition pruning, and fix slow partitioned PostgreSQL queries."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: GitLab incident report
+    url: "https://dev.to/priyanshu_jha_eee132b17e5/the-order-that-got-thrown-away-fixing-gitlabs-audit-event-offset-optimization-j2n"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: article
+  - title: "Use The Index, Luke: Pagination Done the Right Way"
+    url: "https://use-the-index-luke.com/no-offset"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+For GitLab, page 100 of the audit events API took 1,766.8 milliseconds—even though an index-only-scan optimization was already in place [1]. The culprit wasn't a missing index or a broken partition; the code threw away its own ORDER BY and re-sorted by id alone, forcing PostgreSQL to do work it had already been told how to avoid [1]. That single discarded clause turned a roughly 2-millisecond path into a 1.8-second crawl, and it is the same trap waiting inside your 100M-row partitioned table.
+
+---
+
+> ### Real-World Case — GitLab
+>
+> GitLab's audit_events table is range-partitioned by created_at and has a composite index on (group_id, created_at, id). A deep-page audit events API query was still taking about 1.8 seconds even though an index-only-scan pagination optimization already existed, because the code discarded the intended ORDER BY and then re-ordered by id alone.
+>
+> | | |
+> |---|---|
+> | **Challenge** | The query ordered by id instead of the partition key, so the planner had to read roughly 176,000 index entries across many of the table's 151 partitions and sort them. The LATERAL lookup also filtered on id only, meaning it could not prune down to a single partition. |
+> | **Solution** | Using EXPLAIN plans from postgres.ai, a GitLab database reviewer changed the ORDER BY to (created_at DESC, id DESC), matching the existing (group_id, created_at, id) index and the created_at partition key. That let PostgreSQL scan the index backwards, stop after the needed rows, and prune the lookup to one partition. |
+> | **Outcome** | For page 100 of the gitlab-org audit events API, query time dropped from 1,766.8 ms to 2.1 ms (roughly 840x faster) and buffers fell from ~16,400 to ~362. |
+> | **Lesson** | Partition pruning and index-only scans only pay off when the query's ordering and predicates align with the partition key and composite index. Ordering by a non-partition column like id silently forces cross-partition scans, large sorts, and no pruning — always confirm in EXPLAIN that the plan touches only the expected partitions and uses the intended index order. |
+
+---
+
+## Hook — The Query That Should Have Been Fast
+
+It's 2 a.m. when the alert fires: the audit log API has crept past 1.8 seconds, and the 'recent activity' dashboard is now a spinning wheel. The table holds 100 million rows, it is neatly partitioned by date, and there is an index built for exactly this access pattern. So why is the database sweating?
+
+Here is the uncomfortable truth: partitioning and indexes are only as good as the plan PostgreSQL actually executes. One mismatched ORDER BY, one predicate that cannot prune partitions, or one sort that sneaks into the plan, and all that careful schema design quietly stops paying rent. The stakes are real—slow queries page humans, burn CPU, and erode trust—and the fix is usually hiding in plain sight inside EXPLAIN. The question is whether you know where to look before the pager does.
+
+## Problem — Partitioning Is Not a Finish Line
+
+Picture the setup most teams eventually build: an events or audit table that grows by millions of rows a month, range-partitioned by date so old data can be dropped cheaply. The query looks innocent—filter a specific date range, filter a status or group, order by time, then paginate. Yet it is still slow.
+
+Many developers assume that adding partitioning is the finish line [2]. In reality, partitioning only helps when the planner can prune partitions [2]. If your WHERE clause, parameter types, or function calls prevent pruning, PostgreSQL scans every partition and the benefit evaporates. The same story repeats with indexes: an index exists, but it does not match the filter-plus-sort shape of the query, so the planner chooses a sequential scan and a sort.
+
+Consequently, the problem is rarely 'the database is slow.' The problem is a gap between what you intended and what the optimizer inferred. That gap is exactly what EXPLAIN is designed to expose—if you read it closely.
+
+## Real-World Case — GitLab's Audit Events
+
+GitLab ran headfirst into this exact trap. Its audit_events table is range-partitioned by created_at and carries a composite index on (group_id, created_at, id). An index-only-scan pagination optimization already existed [1]. Yet a deep-page request—page 100 of the gitlab-org audit events API—still took about 1,766.8 ms.
+
+The plot twist: the code discarded the intended ORDER BY and then re-ordered by id alone [1]. That broke the match between the query's sort and the index order, so PostgreSQL lost its fast path and fell back to expensive work. After the fix, the same query dropped to 2.1 ms—roughly 840x faster—and buffers fell from about 16,400 to about 362 [1].
+
+The index was fine. The intent was lost in translation. That is the lesson worth taping to your monitor: a query can have all the right objects and still execute the wrong plan.
+
+## Deep Dive — Reading the Plan Like a Detective
+
+When a query on a partitioned table is slow, EXPLAIN (ANALYZE, BUFFERS) is the crime scene [3]. Look for three signals, in this order.
+
+First, partition pruning. A healthy plan touches only the partitions your date range needs; an Append node with many subplans or a 'Subplans Removed: 0' line is a red flag [2][3]. Predicates wrapped in functions, mismatched types, or a filter on a non-partition column can silently disable pruning [7]. Second, index utilization. Compare Seq Scan, Index Scan, and Index Only Scan, then check 'Rows Removed by Filter' and 'Heap Fetches' [4]. Third, expensive sorts. A Sort node using 'external merge Disk' means the sort did not fit in memory—often because no index supplied the required order [4].
+
+Specifically, composite index column order is everything. Equality columns come first, then range columns, then sort columns [6]. For a query like group_id = ? AND created_at BETWEEN ? AND ? ORDER BY created_at, id, an index on (group_id, created_at, id) matches all three jobs at once [6].
+
+| Symptom in EXPLAIN | What it usually means | First fix |
+| --- | --- | --- |
+| Seq Scan across all partitions | Pruning failed | Rewrite predicate or check partition key |
+| Sort with external merge to disk | Index does not match ORDER BY | Composite index in sort order |
+| Index Scan with high Heap Fetches | Visibility map stale or table not clustered | VACUUM, then CLUSTER |
+| Huge rows removed by filter | Low-selectivity index prefix | Reorder index columns |
+| Large OFFSET cost | Deep pagination | Keyset pagination |
+
+Moreover, clustering is a one-time physical reordering, not a permanent guarantee [5]. It can dramatically cut heap reads, but PostgreSQL will not maintain that order as new rows arrive. Finally, OFFSET itself is linear work—page 100 means reading and discarding 99 pages first—which is why keyset pagination often beats a tuned offset [8].
+
+## Workflow — A Repeatable Triage Process
+
+Transform panic into a checklist. The flow below is the same loop GitLab's fix followed: measure, inspect, correct the mismatch, and re-measure [1]. The diagram in this article maps it end to end.
+
+1. Reproduce with real parameters and run EXPLAIN (ANALYZE, BUFFERS) [3].
+2. Confirm only the expected partitions appear—verify pruning before touching indexes [2].
+3. Identify whether the plan uses a Seq Scan, Index Scan, or Index Only Scan, and why [4].
+4. Inspect any Sort or Hash Aggregate node for disk spills and memory pressure.
+5. Design a composite index whose column order mirrors equality, range, then ORDER BY [6].
+6. Evaluate CLUSTER or VACUUM for heap-fetch-heavy scans, remembering clustering is a snapshot, not a promise [5].
+7. Re-run the same EXPLAIN and compare latency and buffers—numbers, not vibes.
+
+Notice that the ORDER BY is treated as a first-class citizen at step 5. Drop it or change it arbitrarily, and the index you built for the filter no longer serves the sort.
+
+## Code Example — Instrument, Index, and Verify
+
+The snippet below uses psql to do what production teams actually do: measure the plan, create a matching index concurrently, cluster a cold partition, and measure again. It mirrors the diagnosis-to-fix loop rather than a toy SELECT.
+
+## Lessons Learned — What to Change Tomorrow
+
+The GitLab story is not about a missing index—it is about a broken contract between the query and the index [1]. Here is what to carry forward.
+
+- Verify partition pruning first. An index cannot rescue a plan that scans every partition [2].
+- Treat ORDER BY as part of your index design. Filter columns and sort columns must live in the same index, in the right order [6].
+- Never discard an intended ORDER BY. Re-sorting by a different column can silently disable an index-only path, exactly as it did for GitLab [1].
+- Read BUFFERS, not just timing. GitLab's buffers fell from about 16,400 to about 362—that is the signature of real improvement [1].
+- Prefer keyset pagination for deep pages. OFFSET scales linearly and punishes page 100 [8].
+- Cluster deliberately. CLUSTER can slash heap fetches, but it is a one-time reorder that new writes will erode [5].
+
+⚠️ Watch Out: CREATE INDEX CONCURRENTLY avoids blocking writes, but it cannot run inside a transaction block and can fail silently if interrupted—always verify the index exists afterward [6]. And do not CLUSTER a hot table casually; it takes an exclusive lock while it rewrites data [5].
+
+If this feels overwhelming, you are not alone. The good news is that the debugging loop is short and repeatable: EXPLAIN, compare, fix the mismatch, repeat. Master that loop and slow queries stop being mysteries and start being puzzles.
+
+---
+
+## Query Triage Flow
+
+```mermaid
+flowchart TD
+    A[Slow query on 100M row partitioned table] --> B[Run EXPLAIN ANALYZE with BUFFERS]
+    B --> C{Unused partitions pruned}
+    C -- No --> D[Fix predicate or partition key]
+    C -- Yes --> E{Index scan used}
+    E -- No --> F[Add composite index matching WHERE and ORDER BY]
+    E -- Yes --> G{Expensive Sort node}
+    G -- Yes --> H[Align index order with ORDER BY]
+    G -- No --> I[Check buffers and deep OFFSET cost]
+    H --> J[CLUSTER or VACUUM as needed]
+    F --> J
+    D --> J
+    J --> K[Re-measure latency and buffers]
+    I --> K
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The moral of GitLab's 840x win is deceptively simple: the optimizer can only honor the plan you actually ask for [1]. Before adding another index, run EXPLAIN (ANALYZE, BUFFERS), verify pruning, and confirm that your index order matches your filter and your ORDER BY [2][6]. The insight worth sharing with your team: a fast query is not the one with the most indexes—it is the one where the query and the index tell the same story.
+
+---
+
+## References
+
+1. [GitLab incident report](https://dev.to/priyanshu_jha_eee132b17e5/the-order-that-got-thrown-away-fixing-gitlabs-audit-event-offset-optimization-j2n) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: Indexes](https://www.postgresql.org/docs/current/indexes.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+7. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — article
+8. [Use The Index, Luke: Pagination Done the Right Way](https://use-the-index-luke.com/no-offset) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

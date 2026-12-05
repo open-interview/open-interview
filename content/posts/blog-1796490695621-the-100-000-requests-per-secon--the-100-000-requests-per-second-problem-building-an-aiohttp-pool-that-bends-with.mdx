@@ -1,0 +1,159 @@
+---
+id: blog-1796490695621-the-100-000-requests-per-secon
+title: "The 100,000 Requests Per Second Problem: Building an aiohttp Pool That Bends Without Breaking"
+slug: the-100-000-requests-per-second-problem-building-an-aiohttp-pool-that-bends-with
+date: "2026-12-05"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: advanced
+tags: ["asyncio", "aiohttp", "concurrency"]
+description: "Learn how to build an aiohttp connection pool with semaphores, exponential backoff, and circuit breakers that degrades gracefully under extreme load."
+question: How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/fault-tolerance-in-a-high-volume-distributed-system-91ab4faae74a"
+    type: article
+  - title: asyncio — Asynchronous I/O
+    url: "https://docs.python.org/3/library/asyncio.html"
+    type: documentation
+  - title: asyncio synchronization primitives
+    url: "https://docs.python.org/3/library/asyncio-sync.html"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: article
+  - title: Exponential backoff
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: article
+  - title: Semaphore (programming)
+    url: "https://en.wikipedia.org/wiki/Semaphore_(programming)"
+    type: article
+  - title: Connection pool
+    url: "https://en.wikipedia.org/wiki/Connection_pool"
+    type: article
+  - title: HTTP persistent connection
+    url: "https://en.wikipedia.org/wiki/HTTP_persistent_connection"
+    type: article
+  - title: "RFC 7230: HTTP/1.1 Message Syntax and Routing"
+    url: "https://datatracker.ietf.org/doc/html/rfc7230"
+    type: documentation
+  - title: "MDN: Keep-Alive header"
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Keep-Alive"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | backend | asyncio, aiohttp, concurrency |
+
+Imagine a service receiving more than a billion calls a day, each one fanning out sixfold to dozens of downstream dependencies, with peaks above 100,000 dependency requests per second. That was Netflix's reality by 2011-2012, and a single slow dependency was enough to consume every shared thread, socket, and connection pool until the whole API collapsed [1]. The same failure mode lives inside far smaller aiohttp services, waiting for one bad afternoon of traffic. The question is not whether you need a connection pool manager, but whether yours degrades gracefully or drags the entire system down with it.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> By 2011-2012, the Netflix API was handling more than 1 billion incoming calls per day that fanned out roughly 6x to dozens of downstream dependencies, with peaks over 100,000 dependency requests per second across thousands of EC2 instances. A single slow or failing dependency could consume shared Tomcat threads, sockets, and connection pools, taking down the entire API even when every other dependency was healthy.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Prevent one bad dependency from exhausting shared resources and causing a cascading failure. Traditional timeouts and retries alone were not enough: at high volume, latency (not outright errors) saturates queues and pools, and unbounded retries amplify load on an already-struggling service. |
+> | **Solution** | Netflix combined multiple isolation techniques rather than relying on any single one: network timeouts and bounded retries, separate thread pools per dependency, semaphores acquired with a non-blocking tryAcquire so callers fail fast instead of queueing, circuit breakers that trip when error thresholds are exceeded, and fallbacks that return degraded-but-functional responses. This resilience work evolved into the open-source Hystrix library, which checks the circuit state, then semaphore/thread-pool capacity, and routes to a fallback on rejection or timeout. |
+> | **Outcome** | Hystrix went on to execute tens of billions of thread-isolated and hundreds of billions of semaphore-isolated calls per day at Netflix, with a dramatic improvement in uptime and resilience. Netflix also popularized the stark math behind the problem: 30 dependencies each at 99.99% uptime yields only ~99.7% overall uptime, or about 3 million failures per billion requests and 2+ hours of downtime per month. During real incidents, tripped circuits and fallbacks let the cluster shed load and recover while still serving a degraded experience. |
+> | **Lesson** | At scale, a dependency does not have to fail for your service to fail—it only has to get slow. Bound concurrency explicitly (semaphore/bulkhead), fail fast instead of queueing, and open a circuit plus serve a fallback so a struggling downstream can recover; naive retries and unbounded connection pools turn one slow dependency into a system-wide outage. |
+
+---
+
+## Hook — When One Slow Service Kills Everything
+
+Picture a service that is perfectly healthy by every dashboard you own. CPU is calm, memory is flat, and each downstream dependency reports green. Then a single dependency slows to a crawl, and within minutes the entire API starts returning 500s. This is not a hypothetical; it is the exact shape of the failure that pushed Netflix toward a new fault-tolerance philosophy. At peak, its API handled over 1 billion incoming calls per day fanning out roughly 6x to dozens of dependencies, cresting above 100,000 dependency requests per second across thousands of EC2 instances [1]. The lesson is uncomfortable: in a fan-out architecture, your reliability is not the average of your dependencies — it is their product. A pool manager is the difference between a service that sheds load and one that suffocates.
+
+## Problem — Shared Resources Are Shared Fate
+
+Every outbound request in an aiohttp service competes for the same finite resources: sockets, file descriptors, event-loop time, and downstream capacity [7]. When a dependency gets slow rather than failing outright, requests pile up, sockets stay checked out longer, and the pool drains. New requests then queue, latency climbs, and the semaphore you never added becomes the queue you never wanted. The math gets brutal fast. Thirty dependencies each running at 99.99% uptime yield roughly 99.7% overall availability — about 3 million failures per billion requests and over two hours of downtime each month [1]. Worse, naive retries amplify the problem: a thundering herd of clients retrying simultaneously can turn a brief blip into a sustained outage [5]. Most teams discover this only after an incident, because a single `session.get()` call hides an enormous amount of machinery — connection acquisition, DNS resolution, TLS handshakes, and timeout enforcement [2][9]. Consequently, the core challenge is not making requests succeed; it is making failure cheap, bounded, and observable.
+
+## Real-World Case — Netflix and the Birth of Hystrix
+
+Netflix did not solve this problem in a design review; it solved it under fire. Its API layer fanned out to dozens of dependencies, and because calls shared Tomcat threads, sockets, and connection pools, one degraded dependency could starve every other call — even the healthy ones [1]. The team built Hystrix around two isolation strategies, thread pools and semaphores, so that a failing dependency could only exhaust its own budget rather than the entire host. The results were not subtle: Hystrix went on to execute tens of billions of thread-isolated and hundreds of billions of semaphore-isolated calls per day, with a dramatic improvement in uptime [1]. During real incidents, tripped circuits and fallbacks let clusters shed load and recover while still serving a degraded experience. The counterintuitive insight is that rejecting requests early is a feature, not a failure. Netflix also made the fan-out math famous: the more dependencies you add, the more certain you are to be down, unless each dependency has its own guardrail [1].
+
+## Deep Dive — Semaphores, Breakers, and the Retry Trap
+
+A production-grade pool is really three patterns wearing one coat. First, a semaphore caps concurrency so the pool cannot be overrun; asyncio's `Semaphore` is the natural primitive, and it pairs with `TCPConnector` limits to bound both in-flight calls and open sockets [3][6]. Second, a circuit breaker tracks failures and, once a threshold trips, fails fast instead of hammering a dying service; after a recovery window it moves to half-open and lets a trial request through [4]. Third, exponential backoff with jitter spaces out retries so clients do not synchronize into a retry storm [5]. Also critical: HTTP keep-alive reuses TCP connections to cut handshake overhead [8][9], but it only pays off when connections are actually returned to the pool and not leaked. Here is the trade-off developers most often miss. Thread pools offer strong isolation at the cost of context switching; semaphores are lighter and faster but require every call path to be disciplined about timeouts [1]. Neither saves you if timeouts are missing, because an unbounded wait is an unbounded resource hold. The table below frames the real decision.
+
+| Strategy | Strength | Weakness | Best Fit |
+|---|---|---|---|
+| Semaphore isolation | Low overhead, simple | Shared event loop, needs strict timeouts | High-throughput async I/O [6] |
+| Thread-pool isolation | Strong blast-radius control | Context-switch cost, more memory | Blocking or latency-sensitive deps [1] |
+| Fail fast (breaker open) | Sheds load instantly | Users see degraded responses | Dependency in sustained failure [4] |
+| Retries with backoff | Recovers transient blips | Amplifies load if unbounded | Short, intermittent errors [5] |
+
+## Workflow — Assembling the Resilient Request Pipeline
+
+The workflow below turns those patterns into a single request path, and the Mermaid diagram maps it end to end. First, check the circuit breaker; if it is open, return a fallback immediately instead of touching the network. Second, acquire a semaphore slot so concurrency stays within the pool budget. Third, issue the request through a shared session whose connector enforces connection limits and keep-alive. Fourth, classify the result: success resets the breaker, while a timeout or client error records a failure. Fifth, if the failure threshold is crossed, trip the breaker to open and start shedding load. Sixth, otherwise retry with exponential backoff and jitter, bounded by a maximum attempt count. Finally, on shutdown, close the session so sockets are not leaked. Each step exists to protect the next, which is why skipping any one of them tends to be invisible until the worst possible moment.
+
+## Code Example — A Pool Manager You Can Actually Ship
+
+The implementation below combines a semaphore, a stateful circuit breaker, bounded retries, and a shared session with connector limits. The breaker starts closed, counts failures, and opens once a threshold is reached; after a recovery window it allows a single trial request through. The manager is an async context manager so the session is always closed, and the semaphore wraps only the actual network call so queuing is explicit. Timeouts are split into total and connect budgets, and backoff is capped with jitter to avoid synchronized retry waves. Swap the single breaker for one per downstream host in a real system, and wire its state into metrics — an open breaker should page someone, not whisper into a log file.
+
+## Lessons Learned — Bending Instead of Breaking
+
+The big takeaway is that graceful degradation is designed, not discovered during an incident. Cap concurrency with a semaphore, bound every wait with a timeout, and add a circuit breaker so a dead dependency stops receiving traffic [3][4][6]. Set retries to a small ceiling and always add jitter, because unbounded retries convert a hiccup into a self-inflicted DDoS [5]. Watch out for the classic battle scars: connection leaks from sessions that are never closed, missing SSL context validation, timeouts that allow infinite waits, and cleanup skipped on application shutdown. Many developers think a bigger pool fixes saturation, but a larger pool often just moves the bottleneck downstream and makes recovery slower. Monitor pool utilization, breaker state, and retry rates as first-class signals. The teams that survive high load are not the ones with the most capacity — they are the ones whose systems fail in small, contained, recoverable pieces [1].
+
+---
+
+## Resilient Request Pipeline
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Circuit Breaker State}
+    B -- Open --> C[Fail Fast / Fallback Response]
+    B -- Half-Open --> D[Allow Trial Request]
+    B -- Closed --> E[Acquire Semaphore Slot]
+    D --> E
+    E --> F{Slot Available?}
+    F -- No --> G[Queue / Apply Backpressure]
+    G --> E
+    F -- Yes --> H[Send via Shared aiohttp Session]
+    H --> I{Success?}
+    I -- Yes --> J[Reset Breaker and Return Body]
+    I -- Timeout / ClientError --> K[Record Failure]
+    K --> L{Threshold Exceeded?}
+    L -- Yes --> M[Trip Breaker to Open]
+    M --> C
+    L -- No --> N{Retries Left?}
+    N -- Yes --> O[Exponential Backoff with Jitter]
+    O --> E
+    N -- No --> P[Propagate Error]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+
+**A:** Implement a connection pool manager for aiohttp using a semaphore to limit concurrent connections, exponential backoff for retrying failed requests, and circuit breaker pattern to gracefully degrade under high load and connection timeouts.
+
+</details>
+
+## Conclusion
+
+Netflix's fan-out crisis proved that reliability is a property of the whole graph, not any single service, and the same physics apply to your aiohttp application at any scale [1]. The next time you add a dependency, treat the semaphore, the timeout, the circuit breaker, and the jittered retry as a single unit of design rather than afterthoughts. Start by bounding concurrency and every wait, then add a breaker and export its state to your metrics before the first incident finds you. The memorable insight worth sharing with your team: a system that fails fast and small will almost always outlast one that fails slowly and everywhere.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/fault-tolerance-in-a-high-volume-distributed-system-91ab4faae74a) — article
+2. [asyncio — Asynchronous I/O](https://docs.python.org/3/library/asyncio.html) — documentation
+3. [asyncio synchronization primitives](https://docs.python.org/3/library/asyncio-sync.html) — documentation
+4. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — article
+5. [Exponential backoff](https://en.wikipedia.org/wiki/Exponential_backoff) — article
+6. [Semaphore (programming)](https://en.wikipedia.org/wiki/Semaphore_(programming)) — article
+7. [Connection pool](https://en.wikipedia.org/wiki/Connection_pool) — article
+8. [HTTP persistent connection](https://en.wikipedia.org/wiki/HTTP_persistent_connection) — article
+9. [RFC 7230: HTTP/1.1 Message Syntax and Routing](https://datatracker.ietf.org/doc/html/rfc7230) — documentation
+10. [MDN: Keep-Alive header](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Keep-Alive) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

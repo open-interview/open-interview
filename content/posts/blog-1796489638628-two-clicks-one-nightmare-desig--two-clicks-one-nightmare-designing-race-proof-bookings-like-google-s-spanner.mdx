@@ -1,0 +1,201 @@
+---
+id: blog-1796489638628-two-clicks-one-nightmare-desig
+title: "Two Clicks, One Nightmare: Designing Race-Proof Bookings Like Google's Spanner"
+slug: two-clicks-one-nightmare-designing-race-proof-bookings-like-google-s-spanner
+date: "2026-12-05"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Learn how Google's Spanner inspired a race-proof booking design using SERIALIZABLE transactions, row locks, MVCC, and retry logic to stop double bookings."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Google incident report
+    url: "https://www.usenix.org/system/files/conference/osdi12/osdi12-final-16.pdf"
+    type: article
+  - title: "PostgreSQL Documentation: Transaction Isolation"
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Explicit Locking"
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+  - title: "Wikipedia: Multiversion concurrency control"
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: "Wikipedia: ACID"
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: "Wikipedia: Optimistic concurrency control"
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: "Wikipedia: Spanner (database)"
+    url: "https://en.wikipedia.org/wiki/Spanner_(database)"
+    type: documentation
+  - title: "Wikipedia: Serializability"
+    url: "https://en.wikipedia.org/wiki/Serializability"
+    type: documentation
+  - title: "PostgreSQL Documentation: Concurrency Control (MVCC)"
+    url: "https://www.postgresql.org/docs/current/mvcc.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: SET TRANSACTION"
+    url: "https://www.postgresql.org/docs/current/sql-set-transaction.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+Google's advertising backend, F1, runs on a database that spans dozens of datacenters and processes reservation- and billing-style transactions where a stale or reordered read is simply unacceptable [1]. The team needed ACID transactions with the strongest isolation guarantees, yet the system also had to stay available through datacenter and machine failures [1]. That tension — perfect consistency versus relentless availability — is the same one you face when two guests try to book the same Airbnb at the exact same moment. Spanner's answer, and the lessons baked into it, will change how you think about preventing double bookings [1].
+
+---
+
+> ### Real-World Case — Google
+>
+> Google's advertising backend (F1) runs on a database that spans dozens of datacenters worldwide, handling high-value reservation- and billing-style transactions where stale or reordered reads are unacceptable. The team needed ACID transactions with the strongest isolation guarantees while keeping the system available through datacenter and machine failures.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Provide globally consistent (serializable) read/write transactions across a distributed database without sacrificing availability or collapsing under global locking, even though clocks on different machines can disagree. |
+> | **Solution** | Google built Spanner, a globally distributed, synchronously replicated (Paxos) database that combines MVCC with two-phase locking and assigns globally meaningful commit timestamps derived from TrueTime — an API that exposes bounded clock uncertainty built from GPS and atomic clocks. For read-write transactions it uses a 'commit-wait' rule: it waits out the measured clock uncertainty before making a commit visible, guaranteeing a serial order without a single global lock. Read-only transactions get consistent snapshot reads at a timestamp and never block writers. |
+> | **Outcome** | Spanner became the first system to deliver externally consistent (strictly stronger than serializable) distributed transactions at global scale, while keeping TrueTime clock uncertainty generally under 10 ms. It backs Google's F1 advertising system and remains available during datacenter failures via synchronous Paxos replication. |
+> | **Lesson** | Serializable isolation and high availability are not a strict either/or: by measuring and bounding clock uncertainty and deliberately waiting a few milliseconds, you can order transactions globally and avoid double-reserving a resource without a fragile global lock. |
+
+---
+
+## Hook — Two Guests, One Calendar, Zero Room for Error
+
+Picture a Friday night. Two guests tap 'Reserve' on the same beach house within milliseconds of each other. Both see an open calendar, both get a cheerful confirmation, and both show up on Saturday with luggage and expectations. The host now has a double booking, two refunds to process, and a review score sliding toward oblivion. This is not a hypothetical edge case; it is the default behavior of a naive read-check-write flow under concurrency. The cruel part is that the bug rarely appears in staging, where traffic is polite and requests arrive one at a time. It waits for a holiday weekend, a viral listing, or a flash sale. By the time you see it, the damage is already in the inbox. So how does a system decide who wins without slowing every other guest to a crawl?
+
+## Problem — The Race Condition Hiding in Plain Sight
+
+The root cause is a tiny gap between checking availability and claiming it. Transaction A reads the calendar and sees an open week. Transaction B does the same. Both then insert a booking. Individually, each request looks correct; together, they violate the one invariant the business cannot break: a property has at most one reservation per night. Database engineers call this a time-of-check to time-of-use race, and it belongs to the same family as lost updates and phantom reads [8]. Adding more web servers makes it worse, because now more requests can pass the check at the same instant. Read replicas add another trap: a replica may still show last night's availability because replication lag is measured in milliseconds, and milliseconds are exactly where double bookings live [4].
+
+The stakes are not abstract. Every double booking means refunds, rehousing costs, support hours, and a host who starts questioning the platform. ⚠️ **Watch out:** the tempting fix is to serialize every booking by locking the whole table. That protects correctness and destroys throughput for popular properties. The real question is narrower: can you protect one date range for one property without turning the entire marketplace into a queue? That question leads straight to Google's hardest consistency problem.
+
+## Real-World Case — Google's Spanner and F1
+
+Google faced this exact tension at planetary scale with F1, the advertising backend behind its reservation- and billing-style transactions [1]. F1 runs on Spanner, a globally distributed database where stale or reordered reads are unacceptable because they can corrupt billing and ad delivery [1]. The team could not simply choose availability and hope consistency followed, and it could not choose consistency at the cost of downtime. Spanner's breakthrough was external consistency, a guarantee strictly stronger than serializable, delivered across dozens of datacenters [1]. It uses TrueTime, a clock API that exposes uncertainty (generally under 10 ms), plus synchronous Paxos replication so the system keeps serving through datacenter and machine failures [1][7]. The impact was not a small benchmark win: it proved that distributed ACID transactions could be both correct and available at global scale. The lesson for a booking system is not to build your own Spanner with atomic clocks and Paxos. It is that correctness must be designed into the transaction boundary from day one, because no amount of caching or retries can repair a write that should never have committed.
+
+## Deep Dive — Isolation Levels, Locks, and the Myth of 'Good Enough'
+
+Not all transactions are created equal. Most databases default to Read Committed, which prevents dirty reads but lets a transaction see a changing snapshot as it runs [2]. Repeatable Read freezes that snapshot, yet phantom rows can still slip through in some engines [2]. Serializable is the strongest standard level: the outcome must match some serial execution of the transactions [8], and the ACID contract is what makes that guarantee meaningful under failure [5].
+
+This is where the plot twists. **SERIALIZABLE does not mean slow queries; it means conflicting transactions abort.** PostgreSQL implements it with Serializable Snapshot Isolation (SSI), which lets reads run without blocking but aborts transactions that form dangerous dependency cycles [2][9]. MVCC is the engine underneath: readers see a consistent snapshot while writers create new row versions, so an availability check does not block an insert [4][9]. Locks still matter. `SELECT ... FOR UPDATE` takes a row-level lock and makes competing writers wait, which is a blunt but reliable way to serialize bookings for one property [3]. Optimistic concurrency control takes the opposite bet: read a version number, update only if it has not changed, and retry when it has [6].
+
+The real trade-off looks like this:
+
+| Strategy | Protects against | Cost | Best for |
+| --- | --- | --- | --- |
+| Read Committed + app checks | Dirty reads only | Cheap | Low-contention reads |
+| Optimistic locking (version column) | Lost updates | Retries under contention | Rarely conflicting writes |
+| `SELECT FOR UPDATE` | Concurrent writers on the same row | Blocking, deadlock risk | Single-property bookings |
+| SERIALIZABLE (SSI) | Phantoms, write skew, races | Aborts and retries | Critical invariants |
+| Exclusion constraint | Overlapping ranges | Schema rigidity | Calendar correctness |
+
+💡 **Insight:** The cheapest correct design often layers these. Use SERIALIZABLE for the transaction, a narrow row lock for contention, and an exclusion constraint as the final backstop.
+
+A common mistake is assuming SERIALIZABLE is free. It is not: conflicting transactions abort, and the application must retry with jittered exponential backoff or users see mysterious failures [2]. Another mistake is locking too much. Locking the entire availability table protects correctness but funnels every booking through one bottleneck, which is disastrous for a hot listing. The sweet spot is a narrow lock key — the property row, a date-range advisory lock, or an exclusion constraint — with SERIALIZABLE as the safety net. 🔥 **Hot take:** If your booking flow cannot survive a retry, it does not have a concurrency strategy; it has a hope strategy.
+
+## Workflow — Designing the Booking Transaction
+
+The sequence diagram below tells the story of two guests racing for the same property. Trace it once before writing code, because the order of operations is the design.
+
+1. **Model the calendar explicitly.** Store bookings with `start_date` and `end_date`, and add a PostgreSQL exclusion constraint on the date range so overlapping rows become physically impossible [3].
+2. **Open a transaction and set it to SERIALIZABLE** for the booking path [2][10].
+3. **Lock a narrow, canonical key.** A `SELECT ... FOR UPDATE` on the property row, or a `pg_advisory_xact_lock` on `property_id`, serializes only bookings for that property [3].
+4. **Re-check availability inside the transaction** using a snapshot read of overlapping ranges. Never trust a value fetched before the lock [4].
+5. **Validate business rules:** guest limits, minimum stay, blackout dates, and payment authorization.
+6. **Insert the booking.** Let the exclusion constraint be the final veto, not your application code.
+7. **Commit, then invalidate the availability cache** for that property. Cache-aside with a short TTL is safer than write-through when invalidation can fail [4].
+8. **Catch serialization failures and retry** with exponential backoff plus jitter. Add a circuit breaker for hot properties so one viral listing cannot exhaust the connection pool [2].
+
+Read replicas are fine for browsing and search, but the booking write must go to the primary. A lagging replica is exactly the stale view that causes double bookings [4]. The diagram makes the conflict path obvious: one guest commits, the other receives a clean conflict response instead of a ghost reservation.
+
+## Code Example — A Retry-Safe Booking Transaction in Python
+
+The implementation below uses PostgreSQL, psycopg2, SERIALIZABLE isolation, a property-row lock, and jittered retries. It is deliberately small, but every line maps to a failure mode discussed earlier. The key decisions are: lock the narrowest possible row, re-check inside the lock, let the database enforce the invariant, and treat serialization failures as expected traffic rather than exceptional errors.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+Here is the part worth taping to a monitor:
+
+- **Correctness is a schema problem, not just an application problem.** An exclusion constraint beats a hundred defensive if-statements.
+- **SERIALIZABLE is a contract, not a magic switch.** You must handle aborts, retries, and backoff.
+- **Lock narrow.** Locking a table to protect one row is like closing a highway to fix a pothole.
+- **Read replicas are for reading.** Booking writes belong on the primary.
+- **Cache invalidation is part of the transaction story,** not an afterthought.
+- **Instrument the invisible.** Track lock waits, serialization failures, retry rates, and conflict rates per property.
+
+Battle scars to avoid:
+
+- Retrying without jitter creates a thundering herd that turns a brief conflict into an outage.
+- Trusting a pre-lock availability check reintroduces the exact race you just removed.
+- Forgetting time zones and date boundaries causes off-by-one-night bugs. Use `[)` ranges and UTC timestamps.
+- Treating a serialization failure as a fatal error teaches users that the platform is flaky when it is actually protecting them.
+
+🎯 **Key point:** Google's Spanner proves the extreme version of this idea: consistency and availability are engineering choices, not absolutes [1]. You do not need atomic clocks to apply the same discipline. You need a transaction boundary that refuses to commit an impossible state.
+
+---
+
+## Booking Conflict Sequence
+
+```mermaid
+sequenceDiagram
+    participant A as Guest A
+    participant B as Guest B
+    participant API as Booking API
+    participant DB as PostgreSQL
+
+    A->>API: POST /bookings (property 42)
+    B->>API: POST /bookings (property 42)
+    API->>DB: BEGIN / SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+    API->>DB: SELECT version FROM properties WHERE id = 42 FOR UPDATE
+    DB-->>API: Row lock granted to Guest A
+    API->>DB: Check overlapping daterange
+    DB-->>API: No conflict
+    API->>DB: INSERT booking RETURNING id
+    DB-->>API: COMMIT (booking 1001)
+    API-->>A: 201 Created
+    Note over A,DB: Guest B waits on the same property row...
+    API->>DB: BEGIN / SET TRANSACTION ISOLATION LEVEL SERIALIZABLE
+    API->>DB: SELECT version FROM properties WHERE id = 42 FOR UPDATE
+    DB-->>API: Row lock granted after A commits
+    API->>DB: Check overlapping daterange
+    DB-->>API: Conflict detected
+    DB-->>API: ROLLBACK
+    API-->>B: 409 Conflict (dates unavailable)
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+The next time two guests tap Reserve at the same moment, the outcome should be a clean 201 for one and a polite 409 for the other — not a support ticket and a refund. Start by adding a range exclusion constraint, wrap the booking path in SERIALIZABLE, lock the property row, and retry serialization failures with jitter. Then measure lock contention and conflict rates before a viral listing finds the weakness for you. The memorable takeaway: availability is what you optimize, but invariants are what you never negotiate. Design the transaction so the wrong answer is impossible, and the right answer becomes boring — which is exactly what a booking system should be.
+
+---
+
+## References
+
+1. [Google incident report](https://www.usenix.org/system/files/conference/osdi12/osdi12-final-16.pdf) — article
+2. [PostgreSQL Documentation: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+3. [PostgreSQL Documentation: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+4. [Wikipedia: Multiversion concurrency control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+5. [Wikipedia: ACID](https://en.wikipedia.org/wiki/ACID) — documentation
+6. [Wikipedia: Optimistic concurrency control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+7. [Wikipedia: Spanner (database)](https://en.wikipedia.org/wiki/Spanner_(database)) — documentation
+8. [Wikipedia: Serializability](https://en.wikipedia.org/wiki/Serializability) — documentation
+9. [PostgreSQL Documentation: Concurrency Control (MVCC)](https://www.postgresql.org/docs/current/mvcc.html) — documentation
+10. [PostgreSQL Documentation: SET TRANSACTION](https://www.postgresql.org/docs/current/sql-set-transaction.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
