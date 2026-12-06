@@ -1,0 +1,246 @@
+---
+id: blog-1796576313940-deployment-is-not-serving-the-
+title: "Deployment Is Not Serving: The DoorDash Story That Will Change How You Ship ML"
+slug: deployment-is-not-serving-the-doordash-story-that-will-change-how-you-ship-ml
+date: "2026-12-06"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Deployment ships the model; serving keeps it alive under load. Learn the difference through DoorDash's 2020 Sibyl story, plus patterns, code, and pitfalls."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: DoorDash incident report
+    url: "https://doordash.engineering/2020/06/29/doordashs-new-prediction-service/"
+    type: article
+  - title: Kubernetes Deployments
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+    type: documentation
+  - title: TensorFlow Serving
+    url: "https://www.tensorflow.org/tfx/guide/serving"
+    type: documentation
+  - title: TorchServe GitHub repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML documentation
+    url: "https://docs.bentoml.com/"
+    type: documentation
+  - title: MLflow documentation
+    url: "https://mlflow.org/docs/latest/index.html"
+    type: documentation
+  - title: CI/CD on Wikipedia
+    url: "https://en.wikipedia.org/wiki/CI/CD"
+    type: article
+  - title: Amazon SageMaker documentation
+    url: "https://docs.aws.amazon.com/sagemaker/"
+    type: documentation
+  - title: MLOps on Wikipedia
+    url: "https://en.wikipedia.org/wiki/MLOps"
+    type: article
+  - title: Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: NGINX HTTP load balancing
+    url: "https://docs.nginx.com/nginx/admin-guide/load-balancer/http-load-balancer/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+In 2020, DoorDash's search-ranking, fraud-detection, and dasher-pay teams were each making predictions inside their own services, and the results were painfully inconsistent. Latency spiked unpredictably, rollouts happened differently in every team, and nobody could answer a simple question: which model version was actually live? DoorDash responded by building Sibyl, a centralized real-time prediction service that cleanly separated runtime inference from training pipelines and storage [1]. The lesson is one every developer eventually learns the hard way: deploying a model and serving a model are two different jobs, and confusing them is where production ML goes to die.
+
+---
+
+> ### Real-World Case — DoorDash
+>
+> As DoorDash's ML usage grew across search ranking, fraud detection, and dasher pay, teams were making predictions inside their own services with inconsistent latency and rollout practices. In 2020, DoorDash built Sibyl, a centralized real-time prediction service, to separate runtime inference from model training pipelines, feature computation, and model/feature storage.
+>
+> | | |
+> |---|---|
+> | **Challenge** | They needed a production-grade way to distinguish and operationalize model deployment concerns (model packaging, rollout, versioned model/feature availability) from model serving concerns (low-latency real-time inference, batching, shadow predictions, and scaling under high QPS) without slowing product teams. |
+> | **Solution** | DoorDash designed Sibyl as a gRPC prediction service that loads versioned LightGBM/PyTorch models from a model store and fetches features from a separate Redis-backed feature store at request time. It focused on serving primitives—batch predictions, async shadow predictions for candidate models, in-memory model caching, and Kotlin coroutines for parallelism—while keeping training pipelines and feature generation in independent systems. They validated it by shadow-calling Sibyl from the search service before migrating production traffic. |
+> | **Outcome** | In load testing, Sibyl handled over 100,000 predictions per second for search-ranking traffic. After production rollout for fraud and dasher pay models, DoorDash saw a 3x drop in prediction latency versus the old prediction service; subsequent platform scaling supported ~100 billion predictions per day and 10x peak prediction growth for larger tenants. |
+> | **Lesson** | Treat model deployment and model serving as different layers with different SLAs: deployment manages artifact/version lifecycle and safe rollout, while serving is a high-throughput runtime optimized for latency, batching, and safe experimentation (like shadow traffic). Separating them let DoorDash scale and migrate models faster with less risk. |
+
+---
+
+## Hook — The Night the Prediction Went Sideways
+
+Picture this: a fraud model ships on Monday, and by Friday the fraud team is paging an on-call engineer because checkout latency doubled. The model itself was fine. The problem was that it lived inside an application service, sharing CPU with request handlers, loading weights on every cold start, and rolling out through a deploy pipeline that had no idea it was shipping a model at all. Now multiply that by three teams — search, fraud, and payments — each inventing its own version of the same broken wheel.
+
+That is the exact situation DoorDash confronted as its ML footprint expanded in 2020 [1]. Teams were making predictions inside their own services with inconsistent latency and rollout practices. Nobody owned the runtime layer, so every team quietly became an accidental model-serving team. The stakes are high because inference sits directly in the user's critical path — a slow prediction is a slow purchase, a slow delivery, or a blocked driver.
+
+Here is the question that should reframe everything: are you describing how you build and ship a model, or how you run it under live traffic? Those are two different journeys, and treating them as one is the original sin of ML operations.
+
+## Problem — Everyone Confuses the Assembly Line With the Engine
+
+The core confusion is simple but expensive. Deployment is the assembly line: infrastructure provisioning, CI/CD, container builds, environment promotion, monitoring hooks, and rollback strategy [7]. Serving is the engine: the runtime API that accepts a request, routes it, loads the right model version, runs inference, and returns a response within a latency budget. They touch each other, but they fail in completely different ways.
+
+When teams collapse the two, several predictable problems appear:
+
+- **Latency becomes a mystery.** Inference competes with business logic for CPU and memory, so a model update can silently degrade an unrelated endpoint.
+- **Rollouts become unownable.** Without a shared serving layer, every team reinvents versioning, canary releases, and rollback — badly and inconsistently.
+- **Cold starts bite at the worst time.** Loading a multi-gigabyte model on first request means the first users after a deploy pay the tax.
+- **Scaling is guesswork.** You cannot horizontally scale pods if you do not understand whether your bottleneck is GPU memory, feature lookups, or network hops.
+
+Many developers think serving is just 'the model behind an API.' In reality, it is a distributed systems problem wrapped around a machine learning problem. The model is the easy part; request routing, model versioning, and autoscaling are where the operational debt accumulates [2].
+
+## Real-World Case — DoorDash Builds Sibyl
+
+DoorDash's answer was Sibyl, a centralized real-time prediction service introduced in 2020 [1]. Instead of letting each team embed prediction logic in its own service, Sibyl drew a clean boundary between four concerns: model training pipelines, feature computation, model and feature storage, and runtime inference. Serving became a first-class platform with a stable contract, and deployment became the process that published models into that platform.
+
+The results were dramatic. In load testing, Sibyl handled more than 100,000 predictions per second for search-ranking traffic [1]. After production rollout for fraud and dasher-pay models, DoorDash saw a 3x drop in prediction latency compared with the old prediction service [1]. The platform later scaled to roughly 100 billion predictions per day and absorbed about 10x peak prediction growth for its largest tenants [1].
+
+Notice what did not happen: DoorDash did not invent a better model. It fixed the boundary between deployment and serving. That is the plot twist. The biggest ML performance win often comes from architecture, not algorithms. Once inference had its own runtime, teams could version models independently, tune autoscaling in one place, and reason about latency as a platform guarantee rather than a per-team hope.
+
+## Deep Dive — The Real Trade-Offs Behind the Boundary
+
+Building on DoorDash's experience, it helps to see the distinction as a set of trade-offs rather than a glossary definition.
+
+| Dimension | Deployment | Serving |
+|---|---|---|
+| Primary job | Ship artifacts safely | Answer requests fast |
+| Core tools | Kubernetes, Terraform, MLflow, GitHub Actions, SageMaker [2][6][8] | TorchServe, TensorFlow Serving, BentoML, FastAPI [3][4][5] |
+| Failure mode | Bad rollout, config drift | Latency spike, cold start, overload |
+| Scaling lever | Replicas, environment promotion | Autoscaling, batching, model optimization |
+| Success metric | Reproducible releases | p99 latency, throughput, error rate |
+
+**Latency vs. throughput.** Real-time inference usually targets sub-100ms responses, while batch scoring can tolerate seconds or minutes. The trap is optimizing for average latency and ignoring p99 — the tail is what users feel during traffic spikes [9].
+
+**Batch vs. real-time.** Precomputing predictions is cheap and fast to serve, but it goes stale. Online inference is fresh but expensive. Mature systems often blend both: batch for stable features, real-time for what changed in the last minute.
+
+**Cold start optimization.** Loading weights at startup, keeping warm pools, and using readiness probes prevents the first request after a deploy from becoming a timeout. Kubernetes readiness gates [2] and horizontal pod autoscaling [10] are the usual levers.
+
+**Versioning and rollback.** A serving layer must know which model version it is running and switch traffic deliberately. Canary and A/B rollout patterns let you split traffic, compare metrics, and roll back in seconds instead of redeploying everything.
+
+## Workflow — From Trained Artifact to Live Prediction
+
+So what does a healthy workflow look like? It separates the two journeys while connecting them through a registry. The Mermaid diagram below tells that story visually: training produces an artifact, deployment publishes it, and serving consumes it under live traffic.
+
+1. **Train and register.** A training pipeline logs metrics and artifacts to a model registry such as MLflow [6]. The registry becomes the single source of truth for versions.
+2. **Build and deploy.** CI/CD packages the serving runtime and model reference into a container, then promotes it through environments using Kubernetes Deployments [2].
+3. **Load and warm.** The serving process loads the pinned model version at startup, avoiding cold-start penalties on first request.
+4. **Route and scale.** A load balancer such as Envoy or NGINX distributes requests, while horizontal pod autoscaling responds to traffic [10][11].
+5. **Observe and decide.** Monitoring feeds latency, throughput, and error metrics back into the deployment pipeline for canaries and rollbacks.
+
+The key insight is that the deployment pipeline should never need to understand inference internals, and the serving layer should never need to understand how the model was trained. Each side talks through a versioned contract.
+
+## Code Example — A Serving Layer That Knows Its Version
+
+The following FastAPI service demonstrates the serving responsibilities DoorDash centralized: version pinning, startup warm-up, input validation, and a readiness signal. It is intentionally small, but the patterns scale.
+
+```python
+import os
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import numpy as np
+
+MODEL_VERSION = os.getenv("MODEL_VERSION", "v1")
+_model = None
+
+def load_model(version: str):
+    # In production, pull artifacts from a registry such as MLflow or S3 by version tag
+    return {"version": version, "weights": np.array([0.2, 0.8])}
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    global _model
+    _model = load_model(MODEL_VERSION)  # Warm up at startup to avoid cold-start latency
+    yield
+    _model = None
+
+app = FastAPI(lifespan=lifespan)
+
+class PredictRequest(BaseModel):
+    features: list[float]
+
+class PredictResponse(BaseModel):
+    score: float
+    model_version: str
+
+@app.get("/healthz")
+def healthz():
+    # Readiness probe: Kubernetes only sends traffic when the model is loaded [2]
+    return {"status": "ok" if _model else "loading"}
+
+@app.post("/predict", response_model=PredictResponse)
+def predict(req: PredictRequest):
+    if _model is None:
+        raise HTTPException(status_code=503, detail="model not ready")
+    if len(req.features) != len(_model["weights"]):
+        raise HTTPException(status_code=422, detail="feature dimension mismatch")
+    score = float(np.dot(req.features, _model["weights"]))
+    return PredictResponse(score=score, model_version=_model["version"])
+```
+
+The `MODEL_VERSION` environment variable is the contract between deployment and serving: the deploy pipeline sets it, and the service reports it back on every response. The `lifespan` handler loads weights once at startup, so the first real request is already warm. The `/healthz` endpoint doubles as a Kubernetes readiness gate, ensuring traffic only arrives after the model exists [2]. Finally, returning `model_version` makes rollbacks and A/B comparisons observable — you can attribute every prediction to a specific artifact.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The DoorDash story ends where most good engineering stories do: with a boundary, not a hero. Sibyl did not make models smarter; it made serving a platform concern, and latency fell 3x as a result [1]. Here is what that means for your team.
+
+- **Separate the registry from the runtime.** Treat model artifacts as versioned releases, and let serving consume versions rather than embedding files in code.
+- **Own the serving layer explicitly.** Someone must own request routing, model loading, autoscaling, and rollback. If every team owns it, nobody does.
+- **Measure p99, not averages.** Tail latency is the number your users experience during the traffic spike you did not plan for.
+- **Warm before you serve.** Load models at startup and gate traffic on readiness [2]. Cold starts are self-inflicted outages.
+- **Make versioning visible.** Return the model version in responses and logs so canaries and rollbacks are data-driven.
+
+⚠️ Watch Out: do not let 'deployment' and 'serving' share a single mental model. They share a pipeline, but they fail differently, scale differently, and deserve different owners.
+
+💡 Insight: the cheapest latency win is often architectural. Before you optimize the model, check whether inference is tangled inside a service that was never designed to run it.
+
+---
+
+## Deployment-to-Serving Architecture
+
+```mermaid
+flowchart LR
+    A[Training Pipeline] --> B[Model Registry<br/>MLflow]
+    C[Feature Store] --> B
+    B --> D[Deployment Pipeline<br/>CI/CD]
+    D --> E[Build Serving Container]
+    E --> F[Deploy to Kubernetes]
+    F --> G[Serving Layer<br/>TorchServe / TF Serving / BentoML]
+    G --> H[Load Balancer<br/>Envoy / NGINX]
+    H --> I[Clients: search, fraud, dasher pay]
+    G --> J[Horizontal Autoscaling]
+    G --> K[Monitoring and Logs]
+    K --> D
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+The moral of the story is that shipping a model and running a model are two disciplines, and the companies that scale ML treat them that way. DoorDash did not win with a fancier algorithm; it won by giving inference its own runtime and letting deployment publish into it [1]. Tomorrow, audit where your predictions actually execute. If they are tangled inside business services, start by carving out a versioned serving contract, add a readiness gate, and measure p99 latency. Your future on-call engineer will thank you — and your users will feel the difference.
+
+---
+
+## References
+
+1. [DoorDash incident report](https://doordash.engineering/2020/06/29/doordashs-new-prediction-service/) — article
+2. [Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) — documentation
+3. [TensorFlow Serving](https://www.tensorflow.org/tfx/guide/serving) — documentation
+4. [TorchServe GitHub repository](https://github.com/pytorch/serve) — documentation
+5. [BentoML documentation](https://docs.bentoml.com/) — documentation
+6. [MLflow documentation](https://mlflow.org/docs/latest/index.html) — documentation
+7. [CI/CD on Wikipedia](https://en.wikipedia.org/wiki/CI/CD) — article
+8. [Amazon SageMaker documentation](https://docs.aws.amazon.com/sagemaker/) — documentation
+9. [MLOps on Wikipedia](https://en.wikipedia.org/wiki/MLOps) — article
+10. [Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+11. [NGINX HTTP load balancing](https://docs.nginx.com/nginx/admin-guide/load-balancer/http-load-balancer/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

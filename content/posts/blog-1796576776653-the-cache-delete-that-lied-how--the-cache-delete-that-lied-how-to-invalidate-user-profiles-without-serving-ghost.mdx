@@ -1,0 +1,161 @@
+---
+id: blog-1796576776653-the-cache-delete-that-lied-how
+title: "The Cache Delete That Lied: How to Invalidate User Profiles Without Serving Ghost Data"
+slug: the-cache-delete-that-lied-how-to-invalidate-user-profiles-without-serving-ghost
+date: "2026-12-06"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Learn safe profile cache invalidation with Redis vs Memcached trade-offs, write-through patterns, and lessons from Meta's stale-cache incident."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Meta (Facebook) incident report
+    url: "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"
+    type: paper
+  - title: Cache (computing)
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: documentation
+  - title: Cache invalidation
+    url: "https://en.wikipedia.org/wiki/Cache_invalidation"
+    type: documentation
+  - title: Redis
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Redis source repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Memcached
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Memcached source repository
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: Caching strategies in Amazon ElastiCache
+    url: "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+At Meta (Facebook), a massive distributed Memcached deployment cached user profile and social-graph data across multiple regions. On profile updates, web servers deleted the cached key after writing to MySQL, but concurrent reads and writes could reorder and let an older value slip back into cache after a newer update [1]. That single race condition turned a simple "delete the key" into a system-design puzzle. If you're building a user profile service, the same trap is waiting for you—and the fix is more interesting than it looks.
+
+---
+
+> ### Real-World Case — Meta (Facebook)
+>
+> Facebook cached user profile and social-graph data in a massive distributed Memcached deployment spanning multiple regions. On profile updates, web servers deleted the cached key after writing to MySQL, but concurrent reads and writes could reorder, allowing an older value to be written back into the cache after a newer update.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Keep billions of cached profile reads consistent with the authoritative databases after a user updates their profile, without overloading MySQL or serving stale data across clusters and regions. |
+> | **Solution** | Facebook used a look-aside cache with delete-based invalidation embedded in SQL statements. Dedicated mcsqueal daemons extracted invalidations from the database commit log and broadcast them to Memcached clusters. To fix stale sets and thundering herds, Facebook added a lease mechanism: a cache miss grants a 64-bit lease token, and a delete invalidates that lease so a delayed stale set is rejected. Remote markers handled cross-region replication lag. |
+> | **Outcome** | Leases reduced peak database query rate for thundering-herd-prone keys from 17K/s to 1.3K/s. Batching invalidations improved the median deletes per packet by 18x, and only 4% of deletes actually invalidated cached data. Invalidation reached four nines of reliability within 1 second in the master region. |
+> | **Lesson** | Deleting a cache key is safer than updating it because deletes are idempotent, but a concurrent miss-fill and update can still write stale data back. A lease or version token is needed to arbitrate writes, and TTL alone is not a consistency strategy. |
+
+---
+
+## Hook — The update that never happened (or did it?)
+
+You ship a profile edit feature. A user changes their bio, hits save, refreshes the page—and sees the old bio staring back. Sound familiar? The database has the new value, the cache has the old one, and your support inbox has a new ticket. This isn't just a cosmetic bug; in social products, stale profile data can break trust, permissions, and downstream feeds [2]. The stakes are simple: every read should feel instant, but no read should lie. Here's the thing, though—making data fast and making data correct are often in tension, and cache invalidation is where that tension gets loud.
+
+## Problem — Why profile caches go stale at the worst time
+
+User profiles are a perfect caching candidate: they are read far more often than they are written, and they power nearly every page view. A cache-aside or write-through layer can slash database load and keep latency predictable [2][3]. But the moment a user updates their profile, you inherit a distributed coordination problem. Which happens first: the database write, the cache delete, or a concurrent read that misses cache and refills it? If those steps interleave badly, stale data wins. The problem gets harder with multiple app servers, multiple cache nodes, and multiple regions. You need a strategy that defines the source of truth, sets a freshness window with TTLs, and makes invalidation reliable even when traffic spikes.
+
+## Real-World Case — Meta (Facebook)
+
+Meta (Facebook) documented this exact failure mode in its scaled Memcached deployment. Web servers wrote profile updates to MySQL, then deleted the Memcached key. Under concurrency, a read could miss the cache, fetch an older value, and write it back after the newer update had already landed—resurrecting stale data [1]. The fix wasn't a single magic command; it was a set of invariants and mechanisms. Leases reduced peak database query rate for thundering-herd-prone keys from 17K/s to 1.3K/s. Batching invalidations improved median deletes per packet by 18x, and only 4% of deletes actually invalidated cached data. In the master region, invalidation reached four nines of reliability within 1 second [1]. The lesson: cache invalidation is a correctness problem, not just a performance tweak.
+
+## Deep Dive — Write-through, TTLs, and the Redis vs. Memcached trade-off
+
+A practical baseline for a profile service is write-through caching with TTL-based expiration. On update, write the new profile to the database, delete the cache key to avoid stale reads, then write the fresh value back to the cache and set a TTL (typically 5–30 minutes for profiles). The TTL is your safety net: even if an invalidation is missed, the stale entry expires [3]. 
+
+Now the trade-off. Redis offers rich data structures, persistence options, and pub/sub messaging that can broadcast invalidation events across app nodes [4][5]. That makes it a strong fit when you need distributed coordination, durability controls, or more complex cache patterns. Memcached is simpler: a fast, multi-threaded, in-memory key-value cache with low overhead and straightforward horizontal scaling [6][7]. It excels at pure caching, but it doesn't provide built-in pub/sub or persistence, so cross-node invalidation and recovery logic must live in your application. 
+
+The counterintuitive insight: "simpler" isn't always simpler operationally. Memcached's minimalism is great until you need reliable distributed invalidation—then your app becomes the coordination layer. Redis gives you more tools, but also more configuration surface area. The right choice depends on whether you need a cache or a cache-plus-coordination system.
+
+## Workflow — A safe profile update path
+
+Building on the Meta lesson, the workflow below treats the database as the source of truth and the cache as a disposable acceleration layer. For reads, use cache-aside: check cache, return on hit, otherwise load from the database and populate the cache with a TTL [2][8]. For writes, commit to the database first, delete the key, then write the fresh value (write-through) and publish an invalidation signal. That publish step matters when multiple app servers hold local state or when you need other nodes to drop cached entries quickly [5].
+
+flowchart TD
+    R[Client requests profile] --> C{Cache hit?}
+    C -->|Yes| RET[Return cached profile]
+    C -->|No| DBR[Read profile from database]
+    DBR --> FILL[Store profile in cache with TTL]
+    FILL --> RET
+    U[Client updates profile] --> DBW[Write new profile to database]
+    DBW --> DEL[Delete cache key]
+    DEL --> WT[Write fresh profile to cache with TTL]
+    WT --> PUB[Publish invalidation event to other nodes]
+    PUB --> DONE[Return success]
+
+Two details keep this honest: always set a TTL so stale data has an expiration date, and monitor cache hit rate, eviction rate, and invalidation lag. If invalidation events are delayed or dropped, the TTL becomes your last line of defense [8]. Ever wondered why "just delete the key" keeps showing up in postmortems? Because deletion is necessary, but ordering and propagation are the real game.
+
+## Code Example — Write-through invalidation with Redis
+
+The snippet below shows a small Python profile service using Redis for caching. It uses cache-aside for reads and a write-through style update path: write the database first, delete the old key, store the fresh value with a TTL, then publish an invalidation event for other nodes [3][8]. In production, you'd also add retries, metrics, and safeguards like leases or version checks for hot keys.
+
+```python
+# See codeExample field for the full runnable snippet.
+```
+
+Walk through the flow: `get_profile()` tries Redis first, then falls back to the database and fills the cache with `setex()` so every entry has a TTL. `update_profile()` commits the new data to the database before touching cache, which keeps the database as the source of truth. It then deletes the key to drop potentially stale data, writes the fresh profile back, and publishes a `profile-updates` event so other app instances can invalidate local caches. The pattern is simple on purpose—but its correctness depends on disciplined ordering and observability.
+
+## Lessons Learned — What to do before the next stale-read incident
+
+The Meta story ends with a useful reminder: caching bugs are often concurrency bugs wearing a performance costume [1]. Treat invalidation as part of your data model, not an afterthought. Use the database as the source of truth, prefer delete-on-write plus a TTL, and pick Redis when you need pub/sub or richer coordination primitives; pick Memcached when you want a lean, fast cache and can own the invalidation logic yourself [4][6]. 
+
+Before shipping, test the ugly cases: concurrent read/write races, cache node failures, and duplicated or missing invalidation events. Measure hit rate, stale-read complaints, and DB load during spikes. If a profile update must be correct immediately, design for it explicitly instead of hoping the cache behaves. The next time a user clicks "Save," your system should have one answer—not two fighting for the screen.
+
+---
+
+## Profile Cache Read and Invalidation Flow
+
+```mermaid
+flowchart TD
+    R[Client requests profile] --> C{Cache hit?}
+    C -->|Yes| RET[Return cached profile]
+    C -->|No| DBR[Read profile from database]
+    DBR --> FILL[Store profile in cache with TTL]
+    FILL --> RET
+    U[Client updates profile] --> DBW[Write new profile to database]
+    DBW --> DEL[Delete cache key]
+    DEL --> WT[Write fresh profile to cache with TTL]
+    WT --> PUB[Publish invalidation event to other nodes]
+    PUB --> DONE[Return success]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+Meta's cache story started with a tiny assumption: deleting a key after a database write would keep profiles fresh [1]. The real journey is realizing that speed, concurrency, and correctness all collide in the same few milliseconds. If you're building a profile cache tomorrow, make the database the source of truth, use delete-on-write plus a TTL, monitor invalidation behavior, and choose Redis or Memcached based on how much coordination you need—not just raw cache speed. The best cache is the one that stays fast without rewriting history.
+
+---
+
+## References
+
+1. [Meta (Facebook) incident report](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) — paper
+2. [Cache (computing)](https://en.wikipedia.org/wiki/Cache_(computing)) — documentation
+3. [Cache invalidation](https://en.wikipedia.org/wiki/Cache_invalidation) — documentation
+4. [Redis](https://en.wikipedia.org/wiki/Redis) — documentation
+5. [Redis source repository](https://github.com/redis/redis) — documentation
+6. [Memcached](https://en.wikipedia.org/wiki/Memcached) — documentation
+7. [Memcached source repository](https://github.com/memcached/memcached) — documentation
+8. [Caching strategies in Amazon ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
