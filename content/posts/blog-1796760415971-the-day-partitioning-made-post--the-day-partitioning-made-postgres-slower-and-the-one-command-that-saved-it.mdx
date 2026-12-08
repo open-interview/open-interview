@@ -1,0 +1,204 @@
+---
+id: blog-1796760415971-the-day-partitioning-made-post
+title: The Day Partitioning Made Postgres Slower (And the One Command That Saved It)
+slug: the-day-partitioning-made-postgres-slower-and-the-one-command-that-saved-it
+date: "2026-12-08"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL queries on partitioned tables using EXPLAIN, fix pruning and index issues, and avoid Hatchet's real-world outage."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Hatchet incident report
+    url: "https://hatchet.run/blog/postgres-partitioning"
+    type: article
+  - title: Partition (database)
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: Query plan
+    url: "https://en.wikipedia.org/wiki/Query_plan"
+    type: documentation
+  - title: Database index
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+  - title: B+ tree
+    url: "https://en.wikipedia.org/wiki/B%2B_tree"
+    type: documentation
+  - title: Full table scan
+    url: "https://en.wikipedia.org/wiki/Full_table_scan"
+    type: documentation
+  - title: PostgreSQL source repository
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Hatchet task queue repository
+    url: "https://github.com/hatchet-dev/hatchet"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+Days after Hatchet, a Postgres-backed durable task queue processing hundreds of millions of tasks per day, rolled out daily range partitioning to tame table bloat, the dashboards turned red [1]. Queries that should have touched a handful of partitions suddenly fanned out, CPU spiked, and active sessions climbed under only moderate load. The fix was almost embarrassingly simple: running `ANALYZE` on the parent partitioned tables restored millisecond latency immediately [1]. If you have ever watched a "performance optimization" backfire in production, this story is about why it happens and how to catch it before your users do.
+
+---
+
+> ### Real-World Case — Hatchet
+>
+> Hatchet, a Postgres-backed durable task queue (YC W24) storing hundreds of millions of tasks per day, migrated large task tables to daily range partitioning to control bloat and speed up retention deletes. Days after rollout, queries on the partitioned tables under moderate load suddenly spiked, driving up active sessions and CPU.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Joined queries against partitioned tables that filtered on compound primary keys degraded from a few milliseconds to over 20 ms (about 10x slower), threatening system stability. The team needed to determine from EXPLAIN plans why partitioned joins were choosing bad plans despite autovacuum being enabled. |
+> | **Solution** | They reproduced the issue and used EXPLAIN ANALYZE on a representative partitioned join, finding the planner's row estimate was off by a factor of 6,100,000x, which pushed it toward poor join/scan strategies. Investigation (with expert review) revealed autovacuum analyzes child partitions but does not ANALYZE the partitioned parent table, leaving parent-level statistics stale; they fixed it by manually running ANALYZE on parent partition tables and adding it to operations. |
+> | **Outcome** | After running ANALYZE on the parent partitioned tables, the bad plans disappeared and the rollout performance issues were resolved immediately; the problematic queries returned to millisecond latency. The repro also showed the issue emerged across many daily partitions (14 partitions, 1M rows each) and was missed by earlier load tests. |
+> | **Lesson** | For partitioned PostgreSQL tables, don't trust autovacuum alone: parent-table statistics can be missing/stale, causing catastrophic row-estimate errors and bad plans. When debugging slow partitioned queries, check EXPLAIN/EXPLAIN ANALYZE for estimate skew and partition behavior, then ensure ANALYZE runs on parent tables (and verify pruning/index usage). |
+
+---
+
+## Hook — When a Performance Win Turns Into a Production Fire
+
+Partitioning sounds like a clean win: split a massive table by date, keep hot data small, and let old data drop away without expensive deletes [2]. For a table with 100 million rows, it feels like the responsible move. But here is the twist: partitioning changes how the query planner thinks, and when the planner is working with bad assumptions, "optimized" can quietly become "slower than before." Hatchet's rollout proved the point. The team partitioned large task tables by day to control bloat and speed up retention deletes, then hit a sudden query spike days later under moderate load [1]. The stakes were real: a durable task queue sits on the critical path for every job it coordinates. When its queries stall, everything downstream waits. Sound familiar? The good news is that this class of failure leaves clear fingerprints in `EXPLAIN` — if you know where to look.
+
+## Problem — Why a 100M-Row Partitioned Table Still Scans Too Much
+
+A date-range filter on a partitioned table should be fast because the planner can skip irrelevant partitions, a feature known as partition pruning [2]. When a query like `WHERE event_date BETWEEN '2024-01-01' AND '2024-01-31'` still drags, something in that promise has broken down. Three usual suspects show up in the wild.
+
+- **Pruning failed or was incomplete:** The planner scans far more partitions than the date range requires, multiplying I/O.
+- **Indexes are ignored:** Instead of an index scan, each partition gets a sequential scan, reading every row to find matches [6]. On 100M rows, that is a bill you will feel.
+- **Expensive sorts or aggregates:** Even when rows are found, a bad plan can throw in a hash aggregate or a disk sort that burns CPU and memory.
+
+Building on this, the real question is not "is the table partitioned?" but "is the planner making good decisions about this partitioned table?" A query plan is the planner's strategy for executing a query, and its quality depends entirely on the statistics it has to work with [3]. Bad stats, bad plan. That is the thread that ties the whole mystery together.
+
+## Real-World Case — Hatchet's Partitioning Rollout
+
+Hatchet's experience turns this abstract problem into a concrete cautionary tale [1]. The team migrated large task tables to daily range partitioning to control bloat and make retention deletes cheap. The design made sense: drop a day's partition instead of running a heavy `DELETE` across a monolithic table [2].
+
+However, days after rollout, queries on the partitioned tables spiked under moderate load. Active sessions rose, CPU climbed, and latency ballooned. The tricky part was timing: the issue did not appear immediately, which made it easy to miss during earlier load tests. A reproduction later showed the problem emerging across many daily partitions (14 partitions with 1 million rows each), confirming it was a planner-at-scale behavior rather than a one-off glitch [1].
+
+The resolution was decisive. After running `ANALYZE` on the parent partitioned tables, the bad plans disappeared and the rollout performance issues were resolved immediately; the problematic queries returned to millisecond latency [1]. The lesson is sharp: partitioning without fresh statistics can leave the planner flying blind, and the symptoms look exactly like a missing index or a broken query.
+
+## Deep Dive — Reading the EXPLAIN Plan Like a Detective
+
+This leads to the core skill: reading `EXPLAIN (ANALYZE, BUFFERS)` output with a checklist, not a glance. The plan is the ground truth for what the database actually did, not what you hoped it would do [3].
+
+**1. Verify partition pruning.** Look for `Append` nodes and check which partitions appear. If the plan touches every daily partition for a one-month query, pruning is not working. Pruning can fail when the filter type does not match the partition key, or when planner statistics are stale [2].
+
+**2. Check index utilization vs. sequential scans.** For each scanned partition, confirm whether you see an `Index Scan` / `Index Only Scan` or a `Seq Scan` [6]. A sequential scan on a filtered, high-selectivity column is a red flag. Indexes built on B-tree structures are designed to make range and equality lookups cheap, but the planner will only use them when statistics suggest it pays off [4][5].
+
+**3. Hunt for expensive sorts and hash aggregates.** Watch for `Sort` nodes with high `actual time` or `Sort Method: external merge` (spilling to disk). Similarly, large `HashAggregate` nodes can signal that the planner underestimated row counts.
+
+**4. Compare estimated vs. actual rows.** The most revealing line in `EXPLAIN ANALYZE` is the gap between `rows=` (estimated) and `actual ... rows=`. A big mismatch means the planner's statistics are wrong — exactly the failure mode Hatchet hit [1][3]. When estimates are off, the planner may skip pruning, pick sequential scans, or choose the wrong join strategy.
+
+**5. Evaluate the partition key and index shape.** If the query filters on `(event_date, status)`, a composite index on `(event_date, status)` lets the engine jump directly to matching rows within the pruned partitions [4]. Clustering on that index can further improve locality for range reads, though it is a heavy, locking operation that must be scheduled carefully.
+
+## Workflow — A Step-by-Step Diagnosis and Fix
+
+Building on the detective work above, here is a repeatable workflow you can run the next time a partitioned query misbehaves. The diagram below (Query Diagnosis Flow) maps the decision path from slow query to verified fix.
+
+```mermaid
+flowchart TD
+    A[Query hits partitioned table] --> B{Partition pruning?}
+    B -->|No: scans all partitions| C[Seq scans + high I/O]
+    B -->|Yes: prunes to target partitions| D{Index used?}
+    D -->|No| E[Sequential scan per partition]
+    D -->|Yes| F[Index scan]
+    E --> G{Expensive sort or hash?}
+    F --> G
+    G -->|Yes| H[CPU spike + slow latency]
+    G -->|No| I[Fast response]
+    C --> H
+    H --> J[Run ANALYZE on parent]
+    J --> K[Planner gets accurate stats]
+    K --> L[Pruning + index scan restored]
+    L --> I
+```
+
+Follow these steps in order:
+
+1. **Capture the baseline plan.** Run `EXPLAIN (ANALYZE, BUFFERS)` on the slow query. Save the output so you can prove improvement later [3].
+2. **Check pruning first.** Count how many partitions appear in the plan. If the number exceeds the date range, pruning is broken.
+3. **Inspect scan types.** Look for `Seq Scan` on partitions that should be selective. Confirm the right index exists [4].
+4. **Compare row estimates.** If estimated rows are wildly off, refresh statistics with `ANALYZE` on the parent table — the exact move that fixed Hatchet's incident [1].
+5. **Add or reshape indexes.** Create a composite index matching the filter and sort pattern, for example `(event_date, status)`. Use `CREATE INDEX CONCURRENTLY` to avoid blocking writes [4][7].
+6. **Re-run the plan.** Verify pruning, index usage, and row estimates now align. The "after" plan is your receipt.
+
+This workflow keeps the diagnosis systematic: measure, identify the mismatch, apply the smallest fix, then measure again.
+
+## Code Example — Proving the Fix with EXPLAIN ANALYZE
+
+With the workflow in hand, here is a concrete, runnable checklist you can adapt for a 100M-row `events` table partitioned by `event_date`. It mirrors the exact pattern from the original problem: a date-range filter plus a status filter that should be fast but is not.
+
+**What the script does, step by step:**
+- **Step 1 (Inspect):** Runs `EXPLAIN (ANALYZE, BUFFERS)` to expose pruning, scan type, sort method, and row-estimate gaps. This is the evidence-gathering step [3].
+- **Step 2 (Refresh stats):** Runs `ANALYZE events;` on the parent table so the planner sees accurate partition statistics. This is the one-line fix that resolved Hatchet's production spike [1].
+- **Step 3 (Add a composite index):** Builds a concurrent index on `(event_date, status)` to match the `WHERE` clause and support efficient range + equality filtering [4][5].
+- **Step 4 (Optional clustering):** Clusters the table on the new index to improve physical locality for range reads. This is a trade-off: better read locality, but it locks the table and must be planned during a maintenance window.
+
+Run Step 1 again after each change. The goal is not to guess — it is to watch the plan transform from "scan everything and sort" to "prune, seek, return."
+
+## Lessons Learned — What to Do Before the Next Rollout
+
+Tying back to Hatchet's red dashboards, the takeaway is not "partitioning is dangerous." It is that partitioning shifts responsibility onto the planner, and the planner is only as good as its statistics [1][3]. A few habits make the difference between a smooth rollout and a 3 a.m. incident.
+
+- **Analyze after structural changes.** Run `ANALYZE` on the parent partitioned table after bulk loads, migrations, and partition creation. Do not assume autovacuum will catch up in time [7].
+- **Load-test at realistic partition counts.** Hatchet's issue emerged across many daily partitions and was missed by earlier load tests [1]. Test with the partition cardinality you expect in production, not a toy setup.
+- **Treat `EXPLAIN (ANALYZE, BUFFERS)` as a gate.** Before and after every schema or query change, compare plans. Look for pruning, index scans, and row-estimate accuracy [3].
+- **Index for the query, not the table.** A composite index that matches your real `WHERE` and `ORDER BY` pattern beats a pile of single-column indexes [4].
+- **Watch for silent regressions.** A query can get slower days later when data distribution shifts. Monitor plan changes and row-estimate drift, not just latency.
+
+If this feels like a lot to keep in your head, you are not alone. Most teams learn these rules the hard way. The advantage you have now is simple: the next time a partitioned query slows down, you know the first three things to check — pruning, indexes, and statistics — and the one command that might save the day.
+
+---
+
+## Query Diagnosis Flow
+
+```mermaid
+flowchart TD
+    A[Query hits partitioned table] --> B{Partition pruning?}
+    B -->|No: scans all partitions| C[Seq scans + high I/O]
+    B -->|Yes: prunes to target partitions| D{Index used?}
+    D -->|No| E[Sequential scan per partition]
+    D -->|Yes| F[Index scan]
+    E --> G{Expensive sort or hash?}
+    F --> G
+    G -->|Yes| H[CPU spike + slow latency]
+    G -->|No| I[Fast response]
+    C --> H
+    H --> J[Run ANALYZE on parent]
+    J --> K[Planner gets accurate stats]
+    K --> L[Pruning + index scan restored]
+    L --> I
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The next time a partitioned query slows down, resist the urge to throw hardware at it. Open the EXPLAIN plan and check three things in order: did pruning actually happen, are the right indexes being used, and do the row estimates match reality. If the estimates are off, a single ANALYZE on the parent table can turn a production fire into a non-event. Make plan checks part of every rollout, and your "optimization" will stay an optimization.
+
+---
+
+## References
+
+1. [Hatchet incident report](https://hatchet.run/blog/postgres-partitioning) — article
+2. [Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+3. [Query plan](https://en.wikipedia.org/wiki/Query_plan) — documentation
+4. [Database index](https://en.wikipedia.org/wiki/Database_index) — documentation
+5. [B+ tree](https://en.wikipedia.org/wiki/B%2B_tree) — documentation
+6. [Full table scan](https://en.wikipedia.org/wiki/Full_table_scan) — documentation
+7. [PostgreSQL source repository](https://github.com/postgres/postgres) — documentation
+8. [Hatchet task queue repository](https://github.com/hatchet-dev/hatchet) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

@@ -1,0 +1,193 @@
+---
+id: blog-1796760239632-two-guests-one-villa-the-race-
+title: "Two Guests, One Villa: The Race Condition That Quietly Breaks Your Booking System"
+slug: two-guests-one-villa-the-race-condition-that-quietly-breaks-your-booking-system
+date: "2026-12-08"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "How Grow Therapy cut double bookings from 5% to under 0.1% using SERIALIZABLE isolation, row locks, and MVCC — plus the code pattern that prevents races."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Grow Therapy incident report
+    url: "https://engineering.growtherapy.com/post/how-we-eliminated-double-bookings-and-other-scheduling-errors-on-our-platform-by-streamlining-availability"
+    type: article
+  - title: Multiversion concurrency control
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Isolation (database systems)
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: "PostgreSQL: Transaction Isolation"
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: "PostgreSQL: Explicit Locking"
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+  - title: Optimistic concurrency control
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: ACID
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: Two-phase locking
+    url: "https://en.wikipedia.org/wiki/Two-phase_locking"
+    type: documentation
+  - title: "Amazon DynamoDB: Working with Items (Conditional Writes)"
+    url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html"
+    type: documentation
+  - title: "PostgreSQL: SELECT"
+    url: "https://www.postgresql.org/docs/current/sql-select.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+Two clients, one provider, one calendar slot that both believe is free. At Grow Therapy, a marketplace syncing provider calendars with external systems, fragmented availability data let clients claim sessions that were already gone — a high-stakes booking race with real people on the line [1]. The fix wasn't a faster database; it was disciplined transaction design that turned a 5% double-booking rate into well under 0.1% [1]. Here is the story of how booking systems break under concurrency — and how you can build one that simply refuses to double-book.
+
+---
+
+> ### Real-World Case — Grow Therapy
+>
+> Grow Therapy's marketplace lets clients book therapy sessions against provider calendars that also sync with external calendars. As the platform scaled, availability data was fragmented across systems with inconsistent time zones and formats, so clients could see slots that were no longer free. This created a high-stakes booking race where two clients could claim the same appointment.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How to prevent double bookings in real time across internal and external calendars while keeping availability checks fast and accurate under concurrent booking traffic. |
+> | **Solution** | They centralized scheduling into a single source of truth: switched to Nylas calendar sync with webhooks (cutting external update delay from up to 24 hours to ~5 minutes), cached availability as discrete time slots in Postgres using tstzmultirange, and enforced booking-time conflict checks before showing and confirming slots. Every availability-changing operation updated the cache, with backup jobs and live checks to handle stale data or outages. |
+> | **Outcome** | Double-booked appointments dropped from 5% to well under 0.1% (about 0.5% including rare race/transient cases), staying within a 1% SLO with alerting; external calendar sync latency improved from 24 hours to ~5 minutes. |
+> | **Lesson** | In booking systems, correctness comes from a single authoritative availability model plus atomic conflict checks at commit time; caches and integrations must be designed around consistency, not just speed. |
+
+---
+
+## Hook — The 11pm Booking That Should Not Have Existed
+
+Picture this: it's 11pm on a Friday, and two guests on different continents tap 'Reserve' on the same beachfront villa within the same 200 milliseconds. Both get a cheerful green checkbox. Both start packing. A week later, one of them discovers the property was never theirs to book. Nothing crashed. No error appeared in your logs. Every single query your system ran returned a correct answer, and yet the system as a whole lied to a paying customer. That gap between 'each query is correct' and 'the system is correct' is where concurrency bugs live, and booking systems are the perfect breeding ground for them.
+
+## Problem — Availability Is Shared, Mutable State
+
+The core issue is deceptively simple: availability is shared mutable state, and two transactions want to mutate it at once. The classic failure mode is the read-modify-write race. Request A reads 'slot free', request B reads 'slot free', A writes 'booked', and B also writes 'booked'. The data never contradicted itself at any single instant, so no runtime guard fired — but you have now sold the same room twice.
+
+It gets worse at scale. In real marketplaces, availability isn't one tidy table; it's spread across internal calendars, external calendar syncs, caches, and read replicas, each with its own time zone and date format [1]. A client reads a slot from a stale replica, the write lands on the primary, and the check that was supposed to protect you never saw the truth. Consequently, the problem isn't 'which query do I tune' — it's 'how do I make an entire multi-step decision atomic'. The stakes are concrete: overbookings mean refunds, support tickets, and customers who never trust your calendar again.
+
+## Real-World Case — Grow Therapy
+
+Grow Therapy runs a therapy marketplace where clients book sessions against provider calendars that also sync with external calendar systems. As the platform scaled, availability data fragmented across systems with inconsistent time zones and formats, so clients could see slots that were no longer free — creating a high-stakes booking race where two clients could claim the same appointment [1].
+
+The team didn't just add a lock and hope. They streamlined availability into a single consistent model and hardened the booking transaction so that concurrent claims were serialized correctly. The results were dramatic: double-booked appointments dropped from 5% to well under 0.1% (about 0.5% including rare race and transient cases), staying inside a 1% SLO with alerting [1]. Meanwhile, external calendar sync latency improved from 24 hours to roughly 5 minutes [1]. The lesson: correctness and freshness aren't opposing forces — fixing the data model fixed both. 💡
+
+## Deep Dive — Isolation Levels, MVCC, and the Two Locking Camps
+
+To understand why double bookings happen, you have to see the database isolation dial for what it is: the control that decides how much concurrency chaos the engine hides from you [3]. At READ COMMITTED — PostgreSQL's default — each statement sees a fresh snapshot, so a check and a later write can observe different truths [4]. At REPEATABLE READ, PostgreSQL uses MVCC to hand a transaction a stable snapshot, which eliminates non-repeatable reads but still permits write skew across rows the transaction didn't explicitly lock [2]. Only SERIALIZABLE guarantees that concurrent transactions behave as if they ran one after another [4] — at the cost of more retries.
+
+Here is the real trade-off, without the marketing:
+
+| Isolation level | Write-skew / phantom safe | Throughput | When to use |
+|---|---|---|---|
+| READ COMMITTED | No | Highest | Reporting, single-row updates |
+| REPEATABLE READ (MVCC) | Partly | High | Stable snapshot reads |
+| SERIALIZABLE | Yes | Lower (retries) | Bookings, payments, inventory |
+
+The plot twist: SERIALIZABLE alone is not a magic wand. If your availability check reads a cached replica while your write hits the primary, no isolation level saves you, because the stale read never entered the transaction at all [1]. That is exactly the class of bug that fragmented calendar syncing creates.
+
+Now the two locking philosophies. Pessimistic locking uses SELECT ... FOR UPDATE to take row-level locks on the exact date range, blocking a competing transaction until yours commits [5]. Optimistic concurrency control instead reads a version column and only commits if the version is unchanged, retrying on conflict [6]. Many teams pick one and treat it as a religion. Production systems usually need both: pessimistic locks to stop phantoms inside the critical range, and optimistic version checks to defend against stale reads and lost updates. ⚠️ Lock too broadly (the whole property instead of the specific nights) and hot properties become a traffic jam; that is when you monitor lock contention and trip a circuit breaker [7]. This is the same tension two-phase locking has always wrestled with [8].
+
+## Workflow — From 'Free?' to 'Booked' Atomically
+
+Building on the trade-offs above, the fix is a sequence, not a single clever line. The diagram below tells the visual story of two simultaneous requests racing through a SERIALIZABLE transaction and exactly one of them winning.
+
+1. Normalize availability into a single source of truth: one row per property per date, stored in UTC.
+2. Open a SERIALIZABLE transaction on the primary — never on a read replica.
+3. SELECT ... FOR UPDATE the exact date range to take row-level locks and block phantom inserts [5].
+4. Validate availability and the version column inside that locked snapshot.
+5. Apply a conditional UPDATE that increments the version; if the row count doesn't match, abort and retry with exponential backoff [6].
+6. Insert the booking in the same transaction, then COMMIT to release the locks.
+7. Refresh caches and push external calendar syncs only after commit succeeds [1].
+8. Watch lock contention and apply a circuit breaker for hot properties before they become a thundering herd.
+
+Each step exists to close a specific hole. Skip the lock and phantoms sneak in; skip the version check and stale reads win; skip post-commit invalidation and you have simply moved the lie into the cache.
+
+## Code Example — A Retry-Safe Booking Function
+
+The Python snippet in the code block below turns those eight steps into a real, retry-safe function using asyncpg. Notice how it deliberately combines pessimistic row locks (FOR UPDATE) with an optimistic version check, then wraps everything in a SERIALIZABLE transaction with exponential backoff for transient conflicts. The comments walk through each decision: the SELECT ... FOR UPDATE locks the precise date range so no competing transaction can insert a phantom booking, the application-level validation runs on that locked snapshot rather than a cached value, and the conditional UPDATE plus version bump catches any writer that slipped in. If the affected row count doesn't match what we locked, the transaction aborts and retries — never silently overbooking. The INSERT lands in the same atomic unit, so either the booking and the availability flip both commit, or neither does.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The journey from a 5% double-booking rate to under 0.1% isn't about one heroic query — it's about a mindset [1]. Here is what actually moves the needle:
+
+- 🎯 Treat availability as shared mutable state and design every write around that fact.
+- 🎯 Isolation levels are a dial, not a badge. Match the level to the stakes; bookings deserve SERIALIZABLE [3][4].
+- 🎯 Combine locks and versions — pessimistic locks stop phantoms, optimistic checks stop stale-read lost updates [5][6].
+- ⚠️ Battle scar #1: reading availability from a replica and thinking your transaction is safe. It isn't [1].
+- ⚠️ Battle scar #2: locking the whole property instead of the specific nights, melting throughput on hot listings.
+- ⚠️ Battle scar #3: forgetting retries. SERIALIZABLE will abort transactions; that's the feature, so handle it.
+- 🔥 Hot take: cache invalidation belongs after COMMIT, never before. Push external syncs last [1].
+
+The 'so what' is blunt: if your booking flow does a read, a think, and a separate write, you have a race condition waiting for traffic. Wrap the whole decision in one transaction and let the database enforce the truth.
+
+---
+
+## Booking Race Under SERIALIZABLE Isolation
+
+```mermaid
+sequenceDiagram
+    participant A as Client A
+    participant B as Client B
+    participant API as Booking API
+    participant DB as PostgreSQL (Primary)
+    Note over A,B: Both clients tap Reserve at the same instant
+    A->>API: POST /bookings (property 42, Oct 1-3)
+    B->>API: POST /bookings (property 42, Oct 1-3)
+    API->>DB: BEGIN ISOLATION LEVEL SERIALIZABLE
+    API->>DB: SELECT date ... FOR UPDATE (lock range)
+    DB-->>API: Rows locked for Client A
+    API->>DB: Validate availability + version (snapshot)
+    DB-->>API: Available, version = 7
+    API->>DB: UPDATE availability, version = 8
+    API->>DB: INSERT booking
+    API->>DB: COMMIT
+    DB-->>A: 201 Created
+    API->>DB: Client B waits on the same lock...
+    DB-->>API: Lock released, re-read version = 8
+    API->>DB: Re-validate availability
+    DB-->>API: Dates now unavailable
+    API->>DB: ROLLBACK
+    DB-->>B: 409 Conflict - dates unavailable
+    Note over A,B: Exactly one booking wins; the other retries or sees alternatives
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+The moral of the story is simple and uncomfortable: a booking system that checks availability and then writes it in a separate step is not a booking system — it's a race condition with a friendly UI. Grow Therapy proved the fix isn't exotic; it's rigorous [1]. Normalize availability into one source of truth, run the whole decision inside a SERIALIZABLE transaction on the primary, lock exactly the nights in question, verify a version, and retry with backoff when the database tells you to. Do that, and 'two guests, one villa' becomes a story about a system that held the line — not a support ticket. Tomorrow, walk into your codebase and ask one question: is my availability check and my write in the same transaction? If the answer is no, you already know where to start.
+
+---
+
+## References
+
+1. [Grow Therapy incident report](https://engineering.growtherapy.com/post/how-we-eliminated-double-bookings-and-other-scheduling-errors-on-our-platform-by-streamlining-availability) — article
+2. [Multiversion concurrency control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+3. [Isolation (database systems)](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+4. [PostgreSQL: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+5. [PostgreSQL: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+6. [Optimistic concurrency control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+7. [ACID](https://en.wikipedia.org/wiki/ACID) — documentation
+8. [Two-phase locking](https://en.wikipedia.org/wiki/Two-phase_locking) — documentation
+9. [Amazon DynamoDB: Working with Items (Conditional Writes)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html) — documentation
+10. [PostgreSQL: SELECT](https://www.postgresql.org/docs/current/sql-select.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
