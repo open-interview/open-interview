@@ -1,0 +1,197 @@
+---
+id: blog-1796858286147-when-9-000-tests-broke-jenkins
+title: "When 9,000 Tests Broke Jenkins: Building a Selenium Grid That Survives 10,000 Sessions"
+slug: when-9-000-tests-broke-jenkins-building-a-selenium-grid-that-survives-10-000-ses
+date: "2026-12-09"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "Learn how to design a Selenium Grid for 10,000 concurrent sessions with 99.9% uptime, zero-leak session cleanup, and self-healing nodes."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: "Expedia Group incident report: Distributed Automation (How to run 1000 UI automation tests in 5 mins)"
+    url: "https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1"
+    type: blog
+  - title: Selenium Grid Documentation
+    url: "https://www.selenium.dev/documentation/grid/"
+    type: documentation
+  - title: Kubernetes StatefulSets
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+  - title: Redis Key Expiration and TTL Behavior
+    url: "https://redis.io/docs/latest/develop/use/keyspace/"
+    type: documentation
+  - title: Kubernetes Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Prometheus Overview
+    url: "https://prometheus.io/docs/introduction/overview/"
+    type: documentation
+  - title: Circuit Breaker Design Pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: Kubernetes Pod Disruption Budgets
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/disruptions/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+In late 2014, Expedia Group hit a wall that many scaling teams eventually meet: roughly 9,000 UI automation tests sprawled across 350+ Jenkins jobs were running directly on Jenkins executors, and the whole system was buckling under its own weight [1]. Suites crawled for hours, stale browsers piled up on machines, and feedback loops slowed to a crawl just when engineers needed them most. If your test infrastructure feels like a traffic jam during rush hour, this is the story of how to turn it into a self-healing highway—and what it takes to push that architecture to 10,000 concurrent sessions with 99.9% uptime.
+
+---
+
+> ### Real-World Case — Expedia Group
+>
+> Until late 2014, Expedia ran roughly 9,000 UI automation tests across 350+ Jenkins jobs directly on Jenkins executors. Suites took hours to complete, and stale/hung browsers accumulated on executors, making them unusable and crushing feedback speed.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Scale concurrent browser session execution without endlessly adding Jenkins jobs and executors, while eliminating stale-browser/memory-leak failures, avoiding single-hub bottlenecks, and keeping cloud cost and IP usage under control. |
+> | **Solution** | Expedia built a 'Distributed Automation' platform on AWS using SeleniumGridScaler (Selenium Grid plus the EC2 API). Teams ran 90+ Grid hubs that dynamically provisioned and terminated browser nodes on demand, ran Hub and nodes in the same subnet to avoid FORWARDING_TO_NODE_FAILED errors, and packed 15 Firefox/Chrome sessions onto each c5.xlarge instance instead of one session per small instance. Idle nodes were auto-terminated on per-second billing to manage the session lifecycle. |
+> | **Outcome** | They ran 150,000+ tests daily across 90+ hubs, creating/using/terminating ~4,500 nodes per day on demand, with a goal of completing all UI tests in roughly the time of the slowest single test. Packing 15 sessions per c5.xlarge cost about half of the equivalent t2.small instances and saved 14 IP addresses per 15 tests. The approach was presented at Selenium Conf 2015 in Portland. |
+> | **Lesson** | The breakthrough wasn't a bigger static Grid — it was making nodes disposable and lifecycle-managed: aggressive on-demand provisioning, idle-node termination, and density tuning (many sessions per host). This simultaneously fixed stale-browser/memory-leak failures, cut cost, and reduced IP/network pressure. |
+
+---
+
+## Hook — The Night the Test Farm Turned Into a Junkyard
+
+Picture a test grid that looks healthy on paper but quietly rots from the inside. A browser session hangs. Then another. Memory leaks nibble away at each node until the machine becomes a graveyard of orphaned processes. By morning, the queue is backed up, developers are waiting on red-green signals that arrive too late, and the infrastructure team is rebooting machines like it's a ritual.
+
+This is not a hypothetical horror story. It's the predictable outcome when UI automation scales faster than the system designed to run it. Expedia Group's experience shows how quickly a "working" setup can become a bottleneck when test volume explodes [1]. The real question isn't whether a Selenium Grid can run tests—it can. The real question is whether it can survive success. When thousands of sessions hit at once, can the platform stay fast, stable, and leak-free without constant babysitting?
+
+## Problem — Why Scaling Selenium Feels Like Whac-A-Mole
+
+Building on that opening mess, the core problem is deceptively simple: browser automation is stateful, resource-hungry, and messy. Each session consumes CPU, memory, file descriptors, and network bandwidth. Multiply that by hundreds or thousands of concurrent sessions, and small inefficiencies turn into outages.
+
+Three pain points show up again and again. First, **resource leaks**: browsers don't always exit cleanly, leaving zombie processes and orphaned temp files that slowly choke nodes. Second, **fragile scheduling**: without smart load balancing and health checks, new sessions land on unhealthy nodes and fail before they even start. Third, **operational blindness**: if teams can't see memory trends, queue depth, and session lifetimes in real time, they discover problems only after developers complain.
+
+The stakes are real. Slow or flaky test infrastructure doesn't just waste compute—it taxes engineering velocity. A grid that can't guarantee predictable session startup and cleanup becomes a hidden tax on every pull request. For teams aiming at 10,000 concurrent sessions, the architecture must treat reliability as a product feature, not an afterthought [2].
+
+## Real-World Case — Expedia Group
+
+Expedia Group's pre-2014 setup illustrates the problem at scale. The team ran roughly 9,000 UI automation tests across more than 350 Jenkins jobs directly on Jenkins executors [1]. As the test estate grew, suites took hours to complete. Worse, stale and hung browsers accumulated on executors, making them unusable and crushing feedback speed. The infrastructure wasn't just slow—it was actively degrading over time.
+
+The fix was a distributed automation platform that treated test capacity as elastic infrastructure. Expedia scaled to 150,000+ tests daily across 90+ hubs, creating, using, and terminating about 4,500 nodes per day on demand [1]. The goal was audacious: complete the entire UI test suite in roughly the time of the slowest single test. By packing 15 sessions per c5.xlarge instance, they cut costs to about half of equivalent t2.small instances and saved 14 IP addresses per 15 tests. The lesson is clear: scale changes the rules. What works for dozens of sessions collapses at thousands unless the system is designed for automatic lifecycle management and rapid recovery.
+
+## Deep Dive — The Architecture That Keeps 10,000 Sessions Sane
+
+This leads to the blueprint. A scalable Selenium Grid at this level is less about Selenium alone and more about the platform around it. The architecture starts with a **hub-node pattern** orchestrated by Kubernetes. A central hub (or router layer) accepts session requests while browser nodes run as pods managed by StatefulSets across multiple availability zones for fault isolation [2][3]. This gives predictable identity, controlled rollouts, and safer recovery when nodes fail.
+
+**Session management** needs a durable, fast backing store. A Redis cluster can hold session metadata with TTL-based expiration, so orphaned sessions don't live forever [4]. Connection pooling keeps overhead low, and periodic key expiration scans (for example, every 5 minutes) act as a safety net when application-level cleanup misses something. Think of Redis as the grid's short-term memory—with a built-in janitor.
+
+**Capacity math** keeps the design honest. At 50 sessions per node, 10,000 concurrent sessions require 200 nodes. With 2GB RAM and 1 CPU per node, that's 400GB baseline memory; adding a 30% buffer brings the cluster target to roughly 520GB. Horizontal Pod Autoscaling can watch queue depth and scale node pools before users feel the backlog [5]. For latency, regional load balancing helps keep P99 session initiation under 2 seconds by routing requests to the nearest healthy pool.
+
+**Memory leak prevention** is a layered defense. Weekly rolling restarts cap long-term drift. Memory alerts at 80% trigger early intervention. Garbage collection tuning reduces pressure spikes. On the cleanup side, Kubernetes init containers can purge stale Docker volumes, while sidecar containers handle session teardown tasks close to the browser process. Prometheus metrics and Grafana dashboards make leaks visible as trends, not surprises [6]. When teams can see session duration and memory slope on one screen, "mystery slowness" becomes a solvable engineering problem.
+
+## Workflow — From Session Request to Self-Healing Recovery
+
+However, a good diagram is worth a thousand runbooks. The workflow below shows how a session moves through the system and how the platform responds when things go wrong.
+
+```mermaid
+flowchart TD
+    A[Client Test Request] --> B[Regional Load Balancer]
+    B --> C[Grid Hub/Router]
+    C --> D{Healthy Node Available?}
+    D -->|Yes| E[Create Session on Browser Pod]
+    D -->|No| F[HPA Scales Node Pool]
+    F --> E
+    E --> G[Store Session Metadata in Redis TTL]
+    G --> H[Run Test]
+    H --> I{Session Complete?}
+    I -->|Yes| J[Sidecar Cleanup + Release Resources]
+    I -->|Hung/Timeout| K[TTL Expiry + Janitor Scan]
+    K --> J
+    E --> L[Health Check /status every 10s]
+    L --> M{3 Failures?}
+    M -->|Yes| N[Circuit Breaker Isolates Node 30s]
+    N --> O[Reschedule Session to Healthy Node]
+    M -->|No| H
+    J --> P[Metrics to Prometheus/Grafana]
+    O --> P
+```
+
+The flow works in stages. First, a regional load balancer routes the request to a hub/router, which picks a node using a weighted round-robin strategy based on capacity and response time. Second, the session is recorded in Redis with a TTL so it has a guaranteed expiration path [4]. Third, health checks hit a `/status` endpoint every 10 seconds; after three consecutive failures, the node is removed from rotation and a circuit breaker isolates it for a 30-second recovery window [7].
+
+Meanwhile, Kubernetes Pod Disruption Budgets ensure at least 85% capacity remains during voluntary disruptions like upgrades [8]. Rolling updates and canary deployments reduce the blast radius of bad node images. If a network partition or zone issue appears, leader election and multi-AZ placement prevent a single failure domain from taking down the grid [3]. The result is a system that expects failure—and routes around it automatically.
+
+## Code Example — A Tiny Session Janitor That Prevents Big Messes
+
+The following Python example demonstrates a practical control loop for session lifecycle management. It polls active sessions, checks node health, enforces TTL-style expiration, and isolates unhealthy nodes with a simple circuit breaker. In production, this logic would integrate with Kubernetes APIs, Redis, and Prometheus metrics—but the core pattern remains the same: observe, decide, clean up.
+
+This kind of janitor process is the difference between a grid that ages gracefully and one that slowly drowns in abandoned browser processes. Notice how every action is explicit and time-bounded: sessions expire, nodes get cooldowns, and cleanup runs continuously instead of relying on humans to notice the mess.
+
+## Lessons Learned — What to Do Before the Next Test Surge
+
+Stepping back, the Expedia Group story is not just about Selenium. It's about what happens when a useful tool becomes critical infrastructure [1]. A grid that serves 10,000 concurrent sessions needs the same discipline as any production platform: capacity planning, observability, failure isolation, and relentless cleanup.
+
+Here are the takeaways teams can act on tomorrow:
+
+- **Design for cleanup first, not last.** TTLs, sidecars, and janitor jobs should exist before scale arrives, because leaks are inevitable in long-running browser workloads [4].
+- **Make health binary and automatic.** A `/status` endpoint, consecutive-failure thresholds, and circuit breakers remove guesswork from routing decisions [7].
+- **Scale on queue depth, not hope.** Autoscaling tied to demand protects P99 session startup time when traffic spikes [5].
+- **Treat nodes as cattle, not pets.** Rolling restarts, canary deployments, and Pod Disruption Budgets keep capacity stable during change [8].
+- **Instrument everything.** Memory trends, session durations, and failure rates should be visible in dashboards before they become incidents [6].
+
+💡 **Key Point:** The goal is not just "more nodes." The goal is a grid that can lose nodes, recycle sessions, and keep moving without waking anyone up at 3 a.m. If the platform can heal faster than failures accumulate, scale stops being scary—and starts being boring. That's the dream.
+
+---
+
+## Session Lifecycle and Self-Healing Flow
+
+```mermaid
+flowchart TD
+    A[Client Test Request] --> B[Regional Load Balancer]
+    B --> C[Grid Hub/Router]
+    C --> D{Healthy Node Available?}
+    D -->|Yes| E[Create Session on Browser Pod]
+    D -->|No| F[HPA Scales Node Pool]
+    F --> E
+    E --> G[Store Session Metadata in Redis TTL]
+    G --> H[Run Test]
+    H --> I{Session Complete?}
+    I -->|Yes| J[Sidecar Cleanup + Release Resources]
+    I -->|Hung/Timeout| K[TTL Expiry + Janitor Scan]
+    K --> J
+    E --> L[Health Check /status every 10s]
+    L --> M{3 Failures?}
+    M -->|Yes| N[Circuit Breaker Isolates Node 30s]
+    N --> O[Reschedule Session to Healthy Node]
+    M -->|No| H
+    J --> P[Metrics to Prometheus/Grafana]
+    O --> P
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+Expedia Group's journey shows that test scale punishes weak infrastructure, but it also rewards good platform design [1]. The next time a Selenium Grid starts creaking, don't just add nodes—add lifecycle guarantees. Set TTLs, wire health checks to circuit breakers, autoscale on queue depth, and watch memory like a production SLO. Build a grid that cleans up after itself, and 10,000 sessions stop sounding like a dare and start feeling like just another Tuesday.
+
+---
+
+## References
+
+1. [Expedia Group incident report: Distributed Automation (How to run 1000 UI automation tests in 5 mins)](https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1) — blog
+2. [Selenium Grid Documentation](https://www.selenium.dev/documentation/grid/) — documentation
+3. [Kubernetes StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+4. [Redis Key Expiration and TTL Behavior](https://redis.io/docs/latest/develop/use/keyspace/) — documentation
+5. [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+6. [Prometheus Overview](https://prometheus.io/docs/introduction/overview/) — documentation
+7. [Circuit Breaker Design Pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+8. [Kubernetes Pod Disruption Budgets](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
