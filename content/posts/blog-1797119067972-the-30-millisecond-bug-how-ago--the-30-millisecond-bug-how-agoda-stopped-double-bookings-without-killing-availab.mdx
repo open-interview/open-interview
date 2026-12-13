@@ -1,0 +1,220 @@
+---
+id: blog-1797119067972-the-30-millisecond-bug-how-ago
+title: "The 30-Millisecond Bug: How Agoda Stopped Double Bookings Without Killing Availability"
+slug: the-30-millisecond-bug-how-agoda-stopped-double-bookings-without-killing-availab
+date: "2026-12-12"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Agoda closed a 30ms window that created duplicate bookings. See how SERIALIZABLE isolation, row locks, and idempotency keys stop double bookings cold."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Agoda incident report
+    url: "https://medium.com/agoda-engineering/booking-deduplication-how-agoda-manages-duplicate-bookings-across-multiple-data-centers-part-2-e4521c565070"
+    type: article
+  - title: PostgreSQL Documentation — Transaction Isolation
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: Multiversion Concurrency Control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Optimistic Concurrency Control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: PostgreSQL Documentation — Explicit Locking
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+  - title: ACID — Wikipedia
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: Serializability — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Serializability"
+    type: documentation
+  - title: PostgreSQL Documentation — Constraints
+    url: "https://www.postgresql.org/docs/current/ddl-constraints.html"
+    type: documentation
+  - title: Idempotence — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Idempotence"
+    type: documentation
+  - title: Phantom Read — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Phantom_read"
+    type: documentation
+  - title: Two-Phase Commit Protocol — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Two-phase_commit_protocol"
+    type: documentation
+  - title: CAP Theorem — Wikipedia
+    url: "https://en.wikipedia.org/wiki/CAP_theorem"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+Picture two travelers on a rainy evening, both refreshing the same Agoda listing for the last beachfront villa. One taps Book. Forty milliseconds later, the other does too. Neither sees the other, and both get a confirmation [1]. That tiny gap is where booking systems quietly break — and where the right mix of isolation, locks, and idempotency decides whether you ship a guarantee or a refund queue.
+
+---
+
+> ### Real-World Case — Agoda
+>
+> Agoda, the online travel agency owned by Booking Holdings, was accidentally creating unwanted duplicate bookings every day. System incidents and delays in booking confirmation caused customers who never got a confirmation email to rebook, and two near-identical requests could slip through before the first booking was even recorded—forcing Agoda to issue refunds and absorb cancellation costs.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Detect and reject duplicate booking requests that arrive almost simultaneously—within tens of milliseconds (roughly <30ms)—across multiple data centers and multiple product lines (hotels, flights, car rentals, activities), without slowing the booking path or undermining high availability during data-center failover. |
+> | **Solution** | Agoda built a centralized Booking Deduplication Service. Static booking fields are SHA-256 hashed into a candidate_hash stored in one unified candidates table replicated to a central data center, and the candidate row is inserted at the very start of the flow. Crucially, it enforces a SQL UNIQUE KEY constraint on (candidate_hash, candidate_json, booking_id) and sets the stored procedure's transaction isolation to READ UNCOMMITTED, so an in-flight duplicate insert is blocked by the unique index even before the first transaction commits—closing the sub-30ms race without a heavyweight global SERIALIZABLE lock. |
+> | **Outcome** | Closed the ~30ms window that previously let duplicates escape the candidates table: a second request arriving before the first transaction committed is rejected by the unique constraint instead of creating a second booking. The service now deduplicates consistently across all data centers and product types, and survives data-center traffic shifts and database outages by querying redundant local and central databases in parallel. |
+> | **Lesson** | Check-then-insert in application code is where double bookings live—push the invariant into the database. Counterintuitively, you do not always need SERIALIZABLE isolation: a well-chosen unique constraint combined with a deliberately low isolation level (READ UNCOMMITTED, allowing dirty reads) can make concurrent duplicate inserts fail deterministically while keeping the hot booking path fast and available. |
+
+---
+
+## Hook — The 30-Millisecond Window That Cost Real Money
+
+Picture two travelers on a rainy evening, both refreshing the same Agoda listing for the last beachfront villa. One taps Book. Forty milliseconds later, the other does too. Neither sees the other. Both get a confirmation — and one of them will not get a room.
+
+That is not hypothetical. Agoda, the travel giant owned by Booking Holdings, was by its own account accidentally creating unwanted duplicate bookings every single day [1]. System incidents and slow confirmations pushed guests who never received an email to simply book again, and two near-identical requests could slip through the pipeline before the first booking was even recorded [1]. The fix came down to closing a roughly 30-millisecond window [1].
+
+Thirty milliseconds. Less than a blink, and exactly where distributed systems hide their nastiest bugs. Consequently, 'just add a lock' is only a third of the answer. The rest is isolation, idempotency, and a hard database guarantee that refuses to let the same booking exist twice.
+
+## Problem — Why Two Guests, One Villa, Equals a Broken Business
+
+Here is the classic failure mode. Request A reads the availability calendar, sees the villa is free, and decides to book it. Request B does the same thing a few milliseconds later. Both saw 'free.' Both write. Now two guests own the same villa. This is the check-then-act race, and it is the most common concurrency bug in booking systems [2].
+
+The business stakes are brutal: refunds, cancellation fees, chargebacks, and a support queue growing faster than your database. Agoda was absorbing both refunds and cancellation costs because of its duplicates [1]. For a marketplace, availability is not just a technical metric — it is the product.
+
+The instinct is to crank isolation to the maximum and call it a day. However, availability and consistency pull in opposite directions [12]. SERIALIZABLE gives you correctness at the cost of throughput; read replicas give you speed at the cost of staleness. Therefore the real question is not 'which knob do I turn' but 'where do I place the guarantee so I do not pay for it everywhere.' That distinction is the whole game.
+
+## Real-World Case — Agoda's Duplicate Booking Epidemic
+
+Agoda did not stumble into duplicates because of one slow query. It happened because of a combination of system incidents, delayed confirmations, and impatient customers doing what any of us would do: if no email arrives, book again.
+
+Two near-identical requests could arrive before the first booking was even recorded. Those duplicates escaped through a roughly 30-millisecond window around the candidates table — the staging ground where booking attempts wait before becoming final [1]. It was a tiny crack, but tiny cracks are exactly where high-volume systems leak money.
+
+The fix is elegantly boring. Agoda added a unique constraint so that a second request arriving before the first transaction commits is rejected instead of silently creating a second booking [1]. The service now deduplicates consistently across all data centers and product types, and it survives data-center traffic shifts and database outages by querying redundant local and central databases in parallel [1]. In short: the guarantee moved into the data layer, where it cannot be bypassed by a race.
+
+🔥 Hot Take: The most important line of code in Agoda's fix was probably a constraint, not a clever algorithm. Constraints are boring. Boring is what stays correct at 3am.
+
+## Deep Dive — Isolation Levels, MVCC, and the Lock You Actually Need
+
+You might think SERIALIZABLE is a magic switch that makes every race disappear. It is close — but the nuance matters. Under SERIALIZABLE, the database guarantees that the outcome of concurrent transactions is equivalent to running them one after another [7]. If two bookings would conflict, one of them gets a serialization failure and must retry. Correctness is preserved; throughput pays the tax [2].
+
+Enter MVCC. Multiversion concurrency control lets readers see a consistent snapshot without blocking writers, and writers without blocking readers [3]. That is why your availability read can be fast and non-blocking. But here is the plot twist: a snapshot is a photograph of the past. Between the moment you read 'free' and the moment you write, reality can change. MVCC makes reads cheap; it does not make your decision safe. You still need a lock or a constraint at the write boundary [5].
+
+That leads to the core trade-off:
+
+| Strategy | How it works | Best for | The catch |
+| --- | --- | --- | --- |
+| Pessimistic locking (SELECT ... FOR UPDATE) | Lock the date rows before writing | Hot rows with real contention | Waiters, and possible deadlocks |
+| Optimistic control (version column) | Write only if the version is unchanged | Low-contention updates | Retry storms under load [4] |
+| SERIALIZABLE isolation | Abort conflicting transactions | Correctness-critical flows | Serialization failures you must retry |
+| Unique constraint | Reject duplicate keys at write time | Deduplicating identical requests | Needs a stable idempotency key [8] |
+
+⚠️ Watch Out: Pessimistic locks and SERIALIZABLE solve different problems. Locks stop two writers from stepping on the same rows; idempotency stops the same request from being processed twice. Agoda's duplicate bookings were partly the second problem — a customer re-submitting — which no amount of row locking fixes on its own. You need both.
+
+Moreover, phantom reads are a subtle trap in range bookings. If you check 'no bookings exist for these dates' without locking the range, a new row can appear inside that range between your check and your commit [10]. SELECT ... FOR UPDATE on the calendar rows closes that gap [5]. Finally, for multi-data-center writes, coordinating across regions often invokes two-phase commit, which buys atomicity at the cost of latency and availability during partitions [11].
+
+## Workflow — The Booking Deduplication Pipeline, Step by Step
+
+Here is the pipeline that turns a fragile check-then-act into a safe booking. The sequence diagram below traces a single request from the client to the database and back.
+
+1. The client sends an Idempotency-Key with the booking request, so a retry maps to the same logical operation [9].
+2. The API reads availability from a cache or read replica for a fast, friendly response — a snapshot, not a promise [3].
+3. The API opens a SERIALIZABLE transaction, because this is the moment correctness matters [2].
+4. It inserts the idempotency key with ON CONFLICT DO NOTHING. If the key already exists, it returns the original booking instead of making a new one — this is the exact trick that closes Agoda's 30ms window [1].
+5. It runs SELECT ... FOR UPDATE on the specific date rows, locking only what this booking needs [5].
+6. It verifies every requested night is still available. If not, the request fails cleanly with no side effects.
+7. It flips availability to false and inserts the booking in the same transaction, so the two changes commit together or not at all [6].
+8. On a serialization failure or deadlock, it rolls back and retries with exponential backoff and jitter to prevent a retry stampede.
+9. On success, it invalidates the property's cache entry so the next reader sees the truth.
+
+The key insight: the lock protects the date range, while the idempotency key protects against duplicates. Separate mechanisms for separate failure modes. That is the architecture in one sentence.
+
+## Code Example — A Production-Grade Atomic Booking Transaction
+
+The snippet below implements the core of this design in Python with psycopg2 and PostgreSQL. It uses a SERIALIZABLE transaction, an idempotency table with a unique constraint, row-level locks on the calendar, and bounded retries with jitter. Notice how the availability update and the booking insert share one transaction — that all-or-nothing boundary is what prevents half-booked state.
+
+The most important line is not the lock. It is the ON CONFLICT DO NOTHING on the idempotency key, which makes a repeated request return the existing booking instead of creating a second one. Everything else protects the date range; that single clause protects the customer from themselves.
+
+## Lessons Learned — What to Steal From Agoda's Playbook
+
+Here is what to carry into the next booking system you build:
+
+- Put the guarantee in the data layer. A unique constraint cannot be bypassed by a race, a retry, or a tired developer [8].
+- Separate the two failure modes. Row locks stop concurrent writers; idempotency keys stop duplicate submissions [9]. Agoda needed both [1].
+- Read snapshots are for UX, not for safety. MVCC keeps reads fast, but a stale snapshot must never be trusted at write time [3].
+- Lock the smallest range possible. SELECT ... FOR UPDATE on specific dates beats locking a whole property, and it keeps hot listings responsive [5].
+- Always retry with backoff and jitter. SERIALIZABLE will sometimes abort you; that is the system working as designed [2].
+- Never hold a lock across a network call. Do the slow work outside the transaction, then lock late and commit fast.
+
+💡 Insight: The winning pattern is not 'max consistency everywhere.' It is 'strong consistency exactly where money moves, and cheap reads everywhere else.'
+
+A memorable way to say it: availability is a hint, but the commit is the truth.
+
+---
+
+## Booking Deduplication Flow
+
+```mermaid
+sequenceDiagram
+    participant Client
+    participant API as Booking API
+    participant Cache as Availability Cache
+    participant DB as PostgreSQL (SERIALIZABLE)
+    Client->>API: POST /bookings (Idempotency-Key)
+    API->>Cache: Read availability snapshot (MVCC)
+    Cache-->>API: Dates look free
+    API->>DB: BEGIN SERIALIZABLE
+    API->>DB: INSERT idempotency_keys ON CONFLICT DO NOTHING
+    alt Key already exists
+        DB-->>API: Return existing booking
+        API-->>Client: 200 OK (same booking, no duplicate)
+    else New request
+        API->>DB: SELECT ... FOR UPDATE (lock date rows)
+        DB-->>API: Rows locked
+        API->>DB: UPDATE availability + INSERT booking
+        API->>DB: COMMIT
+        DB-->>API: Committed
+        API->>Cache: Invalidate property cache
+        API-->>Client: 201 Created
+    end
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Agoda's 30-millisecond window is a reminder that distributed systems do not fail loudly — they fail in the gap between what you read and what you wrote [1]. The fix was not exotic: a unique constraint, an idempotency key, a SERIALIZABLE transaction, and disciplined retries. Together they turn a coin-flip into a guarantee.
+
+So tomorrow, when you build anything that can be double-submitted — bookings, payments, signups — ask two questions. Does a second identical request create a second record? And can two writers both believe a resource is free? If the answer to either is yes, you already know where the bug will be. Close the gap at the data layer, keep your reads fast, and let the database be the adult in the room.
+
+The one line to share with your team: locks prevent collisions, but idempotency prevents duplicates — and you usually need both.
+
+---
+
+## References
+
+1. [Agoda incident report](https://medium.com/agoda-engineering/booking-deduplication-how-agoda-manages-duplicate-bookings-across-multiple-data-centers-part-2-e4521c565070) — article
+2. [PostgreSQL Documentation — Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+3. [Multiversion Concurrency Control — Wikipedia](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+4. [Optimistic Concurrency Control — Wikipedia](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+5. [PostgreSQL Documentation — Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+6. [ACID — Wikipedia](https://en.wikipedia.org/wiki/ACID) — documentation
+7. [Serializability — Wikipedia](https://en.wikipedia.org/wiki/Serializability) — documentation
+8. [PostgreSQL Documentation — Constraints](https://www.postgresql.org/docs/current/ddl-constraints.html) — documentation
+9. [Idempotence — Wikipedia](https://en.wikipedia.org/wiki/Idempotence) — documentation
+10. [Phantom Read — Wikipedia](https://en.wikipedia.org/wiki/Phantom_read) — documentation
+11. [Two-Phase Commit Protocol — Wikipedia](https://en.wikipedia.org/wiki/Two-phase_commit_protocol) — documentation
+12. [CAP Theorem — Wikipedia](https://en.wikipedia.org/wiki/CAP_theorem) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

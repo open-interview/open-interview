@@ -1,0 +1,200 @@
+---
+id: blog-1797119750800-the-2-a-m-cache-that-lied-what
+title: "The 2 A.M. Cache That Lied: What Meta's Memcached Empire Teaches You About Invalidation"
+slug: the-2-a-m-cache-that-lied-what-meta-s-memcached-empire-teaches-you-about-invalid
+date: "2026-12-12"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Learn profile cache invalidation the way Meta engineers did: write-through caching, TTLs, Redis vs Memcached trade-offs, thundering-herd protection at scale."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Meta (Facebook) incident report
+    url: "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"
+    type: article
+  - title: Memcached - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Redis - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Cache invalidation - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_invalidation"
+    type: documentation
+  - title: Thundering herd problem - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Thundering_herd_problem"
+    type: documentation
+  - title: Cache replacement policies - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_replacement_policies"
+    type: documentation
+  - title: HTTP caching - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    type: documentation
+  - title: "RFC 9111: HTTP Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc9111"
+    type: documentation
+  - title: redis/redis on GitHub
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: memcached/memcached on GitHub
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+At Meta, a single stale profile key can ripple across billions of requests per second. The company's memcached tier—spread across clusters and regions—handles trillions of cached items, yet every write to MySQL must invalidate exactly the right keys at exactly the right moment [1]. When engineers tuned that invalidation path for thundering-herd-prone keys, peak database query rates dropped from roughly 17,000 queries per second to about 1,300 [1]. The uncomfortable lesson: caching is easy, but knowing when cached data is lying to you is the real engineering problem.
+
+---
+
+> ### Real-World Case — Meta (Facebook)
+>
+> Facebook cached user data—friend lists, status, profile-like objects—in a massive memcached tier spread across clusters and regions. Writes went to MySQL and then invalidated the corresponding cache keys, with cache misses demand-filling from the database.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Deleting the cache key on update was not enough. A slow client could fetch an older DB value while a newer write invalidated the key, then write the stale value back into cache—a 'stale set' that could persist indefinitely. Popular keys also triggered 'thundering herds' where invalidation caused thousands of simultaneous misses to hammer MySQL. |
+> | **Solution** | Facebook added leases to memcached: a cache miss returns a 64-bit lease token tied to the key, and a delete invalidates outstanding leases. Only the lease holder may refill the cache; other clients wait briefly and retry. They also built an invalidation pipeline (mcsqueal/mcrouter) and preferred deletes over sets because deletes are idempotent. |
+> | **Outcome** | For keys prone to thundering herds, peak database query rate fell from about 17,000 queries/sec to 1,300 queries/sec. The system handles billions of requests per second and trillions of cached items, with invalidation achieving four nines of reliability within one second in the master region. |
+> | **Lesson** | Naive delete-on-update invalidation is fundamentally racy. Cache invalidation is a distributed consistency problem, so you need versioning or lease-style arbitration to prevent stale writes—Redis pub/sub can propagate invalidations faster, but it does not by itself fix the stale-set race. |
+
+---
+
+## Hook — The Profile That Wouldn't Update
+
+The pager fires at 2 a.m. Support tickets are stacking up: users changed their display name an hour ago, but the app still serves the old one. The database has the fresh row. The cache has the stale copy. Somewhere between the write and the next read, a key quietly went bad.
+
+Here is the frightening part: every dashboard looks healthy. Hit rate is high, latency is low, CPU is flat. A stale cache is a silent failure—it does not crash, it does not page you at first, it just lies. That is the exact class of bug Meta had to engineer around at planetary scale [1], and it is the bug waiting in your profile service.
+
+## Problem — When Fast Data Becomes Wrong Data
+
+User profile services are overwhelmingly read-heavy. A single popular profile can be requested thousands of times per minute while changing only a few times per day. Caching is the obvious answer: keep hot profiles in memory, skip the database, and watch latency fall.
+
+Then reality arrives. The instant a user updates their profile, two copies of the truth exist—the row in the database and the copy in the cache. Invalidate the wrong key, invalidate too early, or invalidate before the write commits, and your cache becomes a rumor mill. Cache invalidation is famously one of the hard problems in computer science for a reason [4].
+
+The stakes are concrete: support load, broken trust, and in severe cases a database stampede when thousands of requests miss at once [5]. The question is not whether to cache. It is how to make cached data behave.
+
+## Real-World Case — Meta's Memcached Tier
+
+In 2013, Meta's engineering team published a detailed account of scaling memcache across clusters and regions [1]. Friend lists, status updates, and profile-like objects lived in a massive memcached tier. Writes landed in MySQL, then invalidated the corresponding cache keys; misses demand-filled from the database [1].
+
+That design worked—until a hot key expired or was invalidated and thousands of requests missed in the same instant. The result was a thundering herd: a wave of identical queries hammering MySQL [5]. Meta's mitigations included leases and stale-serving strategies that let one request refill a key while others waited or received slightly stale data.
+
+The numbers tell the story. For keys prone to thundering herds, peak database query rate fell from roughly 17,000 queries per second to about 1,300 queries per second [1]. The system serves billions of requests per second and trillions of cached items, and invalidation achieves four nines of reliability within one second in the master region [1]. Translation: strong invalidation is not a nice-to-have—it is the difference between a cache and a liability.
+
+## Deep Dive — Redis vs Memcached, and the Nuances That Bite
+
+Now for the decision every backend developer eventually faces: Redis or Memcached? The honest answer is that both can work, but they optimize for different failure modes [2][3]. Both are open source and battle-tested [9][10].
+
+| Dimension | Redis | Memcached |
+|---|---|---|
+| Data structures | Strings, hashes, lists, sets, sorted sets | Key-value blobs |
+| Invalidation fan-out | Built-in pub/sub | Manual coordination |
+| Persistence | Optional RDB/AOF | None (memory only) |
+| Threading | Mostly single-threaded command execution | Multi-threaded |
+| Best fit | Complex invalidation, durability, leaderboards | Pure high-throughput caching |
+
+Redis's pub/sub lets one node publish an invalidation and every subscriber drop its local copy [3]. Memcached keeps the architecture simple and blazing fast, but teams must build their own invalidation bus [2].
+
+Two more nuances matter. First, delete the key on update rather than overwriting it—deleting is safer when a concurrent read might repopulate a stale value. Second, always set a TTL as a safety net; even perfect invalidation eventually misses an edge case, and TTLs bound the damage [7]. The same freshness-versus-validation tension appears in HTTP caching, where RFC 9111 defines explicit expiration and revalidation [8]. Eviction policy is the other lever: LRU and its variants decide what survives when memory fills [6].
+
+## Workflow — The Invalidation Pipeline, Step by Step
+
+The reliable pattern is write-through for updates plus cache-aside for reads, with an invalidation event for distributed nodes [diagram]. Here is the sequence:
+
+1. Commit the write to the database first—it is the source of truth.
+2. Delete the cache key instead of updating it, avoiding races with concurrent readers.
+3. Publish an invalidation event so other nodes and local L1 caches evict their copies.
+4. On reads, check the cache first; on a miss, acquire a short lock so only one request refills the key.
+5. Set a TTL between 5 and 30 minutes for profiles as a final safety net.
+6. Watch hit rate, database QPS, and invalidation lag—the three metrics that reveal a lying cache.
+
+The diagram below tells that story end to end, from the PUT request to the invalidation fan-out and the guarded read path.
+
+## Code Example — A Production-Shaped Profile Cache
+
+The Python example below wires the pattern together with Redis. It uses cache-aside reads, a distributed lock to prevent a thundering herd, delete-on-write invalidation, and pub/sub fan-out to other nodes [3][9].
+
+The key design choices: the database write happens before the cache delete, the lock uses SET NX PX so only one filler proceeds, the lock is released only by its owner, and a TTL guarantees eventual consistency even if an invalidation message is lost.
+
+## Lessons Learned — What Meta's Experience Actually Teaches
+
+Meta's experience distills into a handful of hard-won rules [1]:
+
+- **Delete, do not overwrite.** A delete is idempotent and avoids resurrecting stale values during concurrent reads.
+- **TTL is your seatbelt.** Even the best invalidation pipeline drops a message eventually; a 5–30 minute TTL bounds the blast radius.
+- **Protect the database from herds.** Locks, leases, or stale-while-revalidate prevent a single hot key from becoming an outage [5].
+- **Choose Redis for coordination, Memcached for raw speed.** If you need pub/sub and durability, Redis earns its overhead [2][3].
+- **Measure invalidation lag, not just hit rate.** A 99% hit rate means nothing if the 1% is stale.
+- **Write the database first.** Invalidating before commit invites a race where a reader refills the old value.
+
+Many developers treat caching as a performance toggle. Teams that operate at scale treat it as a consistency contract with explicit failure modes.
+
+If this feels overwhelming, you are not alone—start with delete-on-write plus a TTL, then add pub/sub and locking as your traffic grows.
+
+---
+
+## Cache Invalidation Sequence
+
+```mermaid
+sequenceDiagram
+    participant U as User
+    participant API as Profile API
+    participant C as Redis Cache
+    participant DB as MySQL
+    participant N as Other Nodes
+    U->>API: PUT /profiles/42
+    API->>DB: UPDATE profile (commit)
+    DB-->>API: new row
+    API->>C: DELETE profile:42
+    API->>C: PUBLISH profile-invalidation
+    C-->>N: invalidation event
+    N->>N: evict local L1 copy
+    U->>API: GET /profiles/42
+    API->>C: GET profile:42
+    alt cache hit
+        C-->>API: fresh profile
+    else cache miss
+        API->>C: SET lock:profile:42 NX PX
+        API->>DB: SELECT profile WHERE id=42
+        DB-->>API: row
+        API->>C: SET profile:42 TTL 15m
+    end
+    API-->>U: profile JSON
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+Meta's memcached tier did not become reliable because someone sprinkled TTLs on keys. It became reliable because engineers measured invalidation, contained thundering herds, and treated staleness as a first-class incident [1]. The next time you add a cache in front of a profile table, ask the uncomfortable question: when this key goes stale, how will you know? Delete on write, publish the invalidation, guard the refill, set the TTL, and watch the lag. Your future 2 a.m. self will thank you.
+
+---
+
+## References
+
+1. [Meta (Facebook) incident report](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) — article
+2. [Memcached - Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+3. [Redis - Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+4. [Cache invalidation - Wikipedia](https://en.wikipedia.org/wiki/Cache_invalidation) — documentation
+5. [Thundering herd problem - Wikipedia](https://en.wikipedia.org/wiki/Thundering_herd_problem) — documentation
+6. [Cache replacement policies - Wikipedia](https://en.wikipedia.org/wiki/Cache_replacement_policies) — documentation
+7. [HTTP caching - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — documentation
+8. [RFC 9111: HTTP Caching](https://datatracker.ietf.org/doc/html/rfc9111) — documentation
+9. [redis/redis on GitHub](https://github.com/redis/redis) — documentation
+10. [memcached/memcached on GitHub](https://github.com/memcached/memcached) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

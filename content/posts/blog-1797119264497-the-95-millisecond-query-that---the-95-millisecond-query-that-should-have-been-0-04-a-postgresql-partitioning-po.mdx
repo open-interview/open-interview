@@ -1,0 +1,201 @@
+---
+id: blog-1797119264497-the-95-millisecond-query-that-
+title: "The 95-Millisecond Query That Should Have Been 0.04: A PostgreSQL Partitioning Post-Mortem"
+slug: the-95-millisecond-query-that-should-have-been-0-04-a-postgresql-partitioning-po
+date: "2026-12-12"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Tines' 17TB PostgreSQL table hit 95ms queries that could run in 0.04ms. Learn how EXPLAIN, partition pruning, and composite indexes fix date-range slowness."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Tines incident report
+    url: "https://www.tines.com/blog/futureproofing-tines-partitioning-a-17tb-table-in-postgresql"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/sql-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: TOAST"
+    url: "https://www.postgresql.org/docs/current/storage-toast.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Routine Vacuuming"
+    url: "https://www.postgresql.org/docs/current/routine-vacuuming.html"
+    type: documentation
+  - title: B-tree — Wikipedia
+    url: "https://en.wikipedia.org/wiki/B-tree"
+    type: documentation
+  - title: "Use The Index, Luke! A Guide to SQL Indexing"
+    url: "https://use-the-index-luke.com/"
+    type: blog
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+Tines' largest PostgreSQL cluster was buckling under a 17TB table that ingested more than 6TB of JSON per day, and adding a single extra filter predicate turned a 52-node Append that took roughly 95ms into a single-partition index scan of about 0.04ms [1]. That is not a rounding error — it is the difference between a query that respects your partitioning strategy and one that quietly ignores it. If you have ever added PARTITION BY RANGE (event_date), assumed your slow queries would fix themselves, and then watched a dashboard time out anyway, this story is for you.
+
+---
+
+> ### Real-World Case — Tines
+>
+> Tines' `output_payloads` table in PostgreSQL was approaching 17TB on its largest cloud cluster and ingesting over 6TB of JSON event data per day. Cleanup jobs were timing out, autovacuum on the TOAST table was evicting other tables from the buffer cache, and the 32TB table-size limit loomed, so the team set out to partition the table.
+>
+> | | |
+> |---|---|
+> | **Challenge** | They first tried the obvious approach—range-partitioning by `created_at` with one partition per day—but their hottest queries filtered by `id`, `key`, and `tenant_id`, not by date. EXPLAIN showed an Append plan that scanned every daily partition, so PostgreSQL could not prune anything, and scanning all partitions drove CPU unacceptably high. |
+> | **Solution** | Using `EXPLAIN ANALYZE`, they compared plans and ruled out naive date-based partitioning. They moved to two-level hash partitioning (16 partitions by `root_story_id`, each split into 8 by `id`, for 128 total) and added per-partition indexes. They also required every hot query to include `root_story_id` to force index scans instead of full-partition scans, and ultimately reverse-engineered PostgreSQL's `hashint8extended` function so queries could target the correct child partition directly and skip catalog/hash routing overhead. |
+> | **Outcome** | Adding a `root_story_id` predicate turned a 52-node Append that took ~95ms into a single-partition index scan of ~0.04ms, and querying partitions directly was 20-40x faster than routing through the parent table. The team migrated the 17TB table via dual writes and shadow reads while handling over 1 billion action runs per week. |
+> | **Lesson** | Partitioning only prunes when the WHERE clause filters on the partition key; EXPLAIN (ANALYZE) will show an Append touching every partition plus one index scan per partition when it doesn't. Choose the partition key from your real query predicates—not the column that seems natural like `created_at`—and always include it in hot queries. Even then, expect planner and routing overhead at scale. |
+
+---
+
+## Hook — The Dashboard That Took 95 Milliseconds Too Long
+
+Picture the scene: a 100-million-row events table, partitioned by month on event_date, 36 shiny partition tables, and a dashboard query that filters a single month down to status = 'completed'. On paper, the planner should open one partition, walk an index, and return in milliseconds. In reality, the query takes two seconds and EXPLAIN reveals an Append node with 36 children. Every partition is being scanned.
+
+This is the moment most developers learn a hard truth: partitioning is a storage layout decision, not a performance switch. The database will happily read every partition unless you give it proof it can skip them. That proof is exactly what the team at Tines had to manufacture when a single missing predicate turned a 52-node Append into a single index scan [1]. Sound familiar? Good — you are in the right place.
+
+## Problem — Partitioning Is a Contract the Planner Has to Believe
+
+Partition pruning is the entire point of partitioning. When it works, the planner inspects your WHERE clause, proves which partitions cannot contain matching rows, and removes them before execution [2]. When it silently fails, you pay the full cost of every partition while congratulating yourself on a 'partitioned' design.
+
+Pruning breaks in boring, brutal ways. Wrap the partition column in a cast or function and the planner can no longer compare it to a constant. Compare a timestamp column to a timestamptz literal and timezone conversion sneaks in. Feed it a parameter it cannot prove at plan time and it may fall back to scanning everything.
+
+Even when pruning works, the battle is only half won. A single monthly partition can hold three million rows. Without an index that matches your filter, the planner chooses a sequential scan. Add an ORDER BY or GROUP BY and an expensive sort can spill to disk. On a busy cluster, the maintenance story matters too: bloated TOAST tables and aggressive autovacuum can evict hot pages from the buffer cache, quietly raising latency on unrelated queries.
+
+The stakes are concrete. Slow analytical queries blow through SLA budgets, force you onto bigger hardware, and wake people up at 3am. So the real question is not 'did I partition?' — it is 'can the planner prove it should skip partitions, and is each surviving partition cheap to read?'
+
+## Real-World Case — Tines and the 17TB Table
+
+In 2026, Tines published a detailed account of exactly this problem at a much larger scale [1]. Their output_payloads table had grown to roughly 17TB on the largest cloud cluster, ingesting more than 6TB of JSON event data every day while handling over one billion action runs per week. PostgreSQL stops accepting writes at its 32TB table-size limit, so the team had a deadline they could watch in the monitoring graphs.
+
+The warning signs were already there. Cleanup jobs were timing out, and the arbitrary JSON shape produced massive autovacuum jobs on the TOAST table. Those vacuums displaced other tables from the buffer cache, forcing disk reads on critical paths. The team even tuned autovacuum to run more often with fewer tuples per run as a stopgap [1].
+
+They evaluated four partitioning strategies before choosing a two-level hash scheme on root_story_id and id. But here is the plot twist that matters for anyone working with date partitions: the win did not come from partitioning alone. It came from giving the planner a predicate it could act on. Every query had to filter on root_story_id to force pruning. Adding that single predicate turned a 52-node Append that took about 95ms into a single-partition index scan of roughly 0.04ms [1]. Querying the derived partition directly was another 20-40x faster than routing through the parent, because the parent path pays for catalog lookups in pg_class and pg_inherits plus hash routing on every call [1].
+
+Tines used hash partitioning, not date partitioning, but the lesson transfers perfectly. The predicate has to engage the pruning logic. On a date-partitioned table, that predicate is your date range — expressed so the planner can prove it.
+
+## Deep Dive — Reading the Plan Like a Detective
+
+Start by reading the plan properly. Bare EXPLAIN gives you estimates; EXPLAIN (ANALYZE, BUFFERS) gives you truth — actual rows, actual time, loop counts, and buffer hits [3]. Always run the version you will act on, then read it top-down.
+
+First, check pruning. In modern PostgreSQL you will see lines like 'Subplans Removed' or 'Partitions removed by pruning' [2]. If instead you see an Append with a child for every partition, pruning failed. Common culprits: casting the column (event_date::date), converting timezones, applying functions, or comparing mismatched types so an implicit cast lands on the column rather than the literal.
+
+Second, check the scan type inside each surviving partition. A Seq Scan on a three-million-row partition is your real cost. A Bitmap Heap Scan can be great for medium selectivity. A plain Index Scan wins for selective predicates. Watch 'Rows Removed by Filter' — a huge number means the index is being used but the predicate is not selective enough.
+
+Third, examine sorts and aggregates. 'Sort Method: external merge Disk' means work_mem was too small and the sort spilled. A HashAggregate over millions of rows can dominate even a perfect index scan.
+
+Now the part most interview answers get subtly wrong — composite index column order. The stock advice is to index (date, filtered_columns). That helps when the date range is the dominant filter and the extra column merely narrows the result. But when you filter a range on date and an equality on status, the better index is often (status, event_date): equality columns first, then the range column, so the engine can seek straight to the slice. Here is the tradeoff:
+
+| Index order | Best when | Watch out for |
+|---|---|---|
+| (event_date, status) | Date range is dominant; status only trims rows | Range scan cannot use status for seeking |
+| (status, event_date) | Equality on status plus a date range | Useless if status is low-cardinality and unselective |
+| (event_date) only | Pure time-window queries and expiry scans | No help once you add equality filters |
+
+Beyond indexing, physical ordering matters. CLUSTER rewrites a table so its physical order matches an index, dramatically improving correlation between index order and heap order for range reads [6]. The catch: it takes an ACCESS EXCLUSIVE lock and does not stay clustered as new rows arrive, so it is a scheduled maintenance operation. With partitions, you can cluster one partition at a time, which keeps the blast radius small.
+
+Finally, do not ignore maintenance. TOAST keeps large JSON values out of the main heap [7], and autovacuum keeps visibility information healthy [8]. When TOAST vacuum runs are huge, they can shove hot pages out of the buffer cache — the exact symptom Tines traced [1]. Tuning autovacuum per table, or partitioning so each vacuum job stays small, keeps steady-state latency predictable.
+
+## Workflow — From Slow Query to Proven Plan
+
+Here is the loop that turns a slow range query into a proven plan. The diagram below maps the decision points; treat it as a checklist you can run in order.
+
+1. Reproduce and measure. Capture p50 and p95 latency, not a single fast run.
+2. Run EXPLAIN (ANALYZE, BUFFERS) on the actual query [3].
+3. Verify pruning. Count Append children and look for 'Partitions removed' [2].
+4. Inspect scans inside surviving partitions. A Seq Scan means you need an index.
+5. Inspect sorts and aggregates. Spills to disk mean work_mem or index gaps.
+6. Design the composite index around equality-first, range-last, then build it with CREATE INDEX CONCURRENTLY [5].
+7. Consider CLUSTER for heavy range workloads, one partition at a time [6].
+8. Re-measure, compare plans side by side, and only then ship.
+
+The Mermaid diagram 'Query Optimization Workflow' encodes this: it branches on pruning first, then scan type, then sort cost, looping back after each fix. The order matters because optimizing an index on a query that was never pruning is wasted effort.
+
+## Code Example — A Reproducible Optimization Playbook
+
+The script below is a reproducible playbook you can adapt to your own cluster. It runs the diagnostic plan, verifies the pruning-friendly form of the predicate, builds a composite index concurrently, clusters the table, refreshes statistics, and re-measures. Each step maps to one box in the workflow diagram, and the detailed line-by-line walkthrough lives in the code explanation field.
+
+Notice the two structural choices that mirror Tines' hard-won lesson: the predicate stays as plain constant comparisons on the partition column so pruning can engage [2], and the index is built CONCURRENTLY so it does not lock out writes on a hot table [5]. The final re-measure is not optional — if the plan did not change, neither did your latency.
+
+## Lessons Learned — What to Carry Into Your Next Slow Query
+
+• Pruning is a contract, not a checkbox. If the planner cannot prove a partition is irrelevant, it will read it. Verify with EXPLAIN, not hope [2][3].
+• The predicate is the product. Tines turned a 52-node Append into a single scan by adding one filter on the partition key [1]. Your date-partitioned equivalent is a clean, constant range on the partition column.
+• Index order is a real decision. Equality columns before range columns is a strong default; measure both before committing [4][5].
+• Physical order compounds index gains. CLUSTER helps range reads but costs a lock and drifts over time [6]. Cluster per partition to limit the blast radius.
+• Maintenance is latency. TOAST vacuum and autovacuum pressure show up as cache misses on unrelated queries [7][8].
+• Beware catalog overhead at scale. Routing through a partitioned parent adds planning cost; at billion-query volumes, direct partition access can be 20-40x faster [1].
+
+⚠️ Watch Out: A composite index on the wrong column order can look correct and still force a wider scan. Always confirm the plan changed the way you expected.
+
+💡 Insight: The fastest query is the one that never opens the partitions it does not need.
+
+---
+
+## Query Optimization Workflow
+
+```mermaid
+flowchart TD
+    A[Slow range query on a 100M-row partitioned table] --> B[Run EXPLAIN ANALYZE, BUFFERS]
+    B --> C{Are irrelevant partitions pruned?}
+    C -- No --> D[Rewrite WHERE as plain constant comparisons on the date column]
+    D --> B
+    C -- Yes --> E{Index Scan or Seq Scan per partition?}
+    E -- Seq Scan --> F[Create composite index on equality column plus date range]
+    F --> G[CLUSTER or reorder to improve correlation]
+    G --> B
+    E -- Index Scan --> H{Expensive Sort or HashAggregate?}
+    H -- Yes --> I[Add covering index or raise work_mem]
+    I --> B
+    H -- No --> J[Plan is healthy: verify p95 latency in production]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The 95ms-to-0.04ms jump at Tines was not a database upgrade or a bigger instance [1]. It was the moment the planner could finally skip work — and that is the whole moral of this story. Partitioning gave the team a place to put the data; a predicate and a matching index gave the planner permission to ignore most of it.
+
+Tomorrow, before you add another index or resize another instance, run EXPLAIN (ANALYZE, BUFFERS) and ask one question: are the partitions I do not need actually being skipped? If the Append still lists every child, you have found your bug. Fix the predicate first, then the index, then the physical layout. Share this with your team the next time someone says 'it is partitioned, so it should be fast' — and watch the conversation change.
+
+---
+
+## References
+
+1. [Tines incident report](https://www.tines.com/blog/futureproofing-tines-partitioning-a-17tb-table-in-postgresql) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: EXPLAIN](https://www.postgresql.org/docs/current/sql-explain.html) — documentation
+4. [PostgreSQL Documentation: Indexes](https://www.postgresql.org/docs/current/indexes.html) — documentation
+5. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+6. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+7. [PostgreSQL Documentation: TOAST](https://www.postgresql.org/docs/current/storage-toast.html) — documentation
+8. [PostgreSQL Documentation: Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html) — documentation
+9. [B-tree — Wikipedia](https://en.wikipedia.org/wiki/B-tree) — documentation
+10. [Use The Index, Luke! A Guide to SQL Indexing](https://use-the-index-luke.com/) — blog
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
