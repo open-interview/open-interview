@@ -1,0 +1,195 @@
+---
+id: blog-1797204689688-two-guests-one-calendar-how-ai
+title: "Two Guests, One Calendar: How Airbnb-Style Transactions Stop the Double Booking Before It Starts"
+slug: two-guests-one-calendar-how-airbnb-style-transactions-stop-the-double-booking-be
+date: "2026-12-13"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Learn how Airbnb-style idempotency keys, SERIALIZABLE isolation, and row-level locks prevent double bookings without sacrificing availability."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Airbnb incident report
+    url: "https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb"
+    type: article
+  - title: ACID — Wikipedia
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: Snapshot isolation — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Snapshot_isolation"
+    type: documentation
+  - title: Optimistic concurrency control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: PostgreSQL SELECT documentation (FOR UPDATE locking clause)
+    url: "https://www.postgresql.org/docs/current/sql-select.html"
+    type: documentation
+  - title: Multiversion concurrency control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Idempotence — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Idempotence"
+    type: documentation
+  - title: Serializability — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Serializability"
+    type: documentation
+  - title: "Amazon DynamoDB: Working with Items (conditional writes)"
+    url: "https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html"
+    type: documentation
+  - title: "RFC 9110: HTTP Semantics (idempotent methods)"
+    url: "https://datatracker.ietf.org/doc/html/rfc9110"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+It only takes two taps in the same second. On a busy Friday night, two guests open the same listing, both see the calendar as free, and both hit Book — and somewhere behind that button, a race condition quietly decides who really gets the keys. Airbnb learned this the hard way: retries, timeouts, and double-taps on its payments platform could fire the same booking charge more than once, risking double-charging guests and double-paying hosts [1]. The fix was not a faster database or a bigger server — it was a careful redesign of how concurrent requests are allowed to touch the same row.
+
+---
+
+> ### Real-World Case — Airbnb
+>
+> In 2019, Airbnb's payments platform processed booking-related charges and host payouts across a large service-oriented architecture. When a guest tapped 'Book', retries, timeouts, or double-clicks could fire the same request multiple times, risking double-charging the guest or double-paying the host.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Guarantee exactly-once money movement in a distributed system backed by MySQL, where concurrent and retried booking requests could create duplicate transactions, without adding unacceptable latency or building a separate idempotency service that would face the same consistency problems. |
+> | **Solution** | Airbnb built Orpheus, a generic idempotency library. Each request carries a unique idempotency key, and the server acquires a database row-level lock on that key inside a transaction, granting an expiring lease so only one identical request proceeds. Requests are split into Pre-RPC (database transaction), RPC (network calls, no database work), and Post-RPC (database transaction) phases. Crucially, idempotency records are read and written only from a sharded master MySQL database, never read replicas or caches. |
+> | **Outcome** | The framework was rolled out across multiple Airbnb payments services, with responses classified as retryable or non-retryable and safely replayed on retry. Sharding by the high-cardinality idempotency key handled scale. Airbnb reported that even seconds of replica lag could cause duplicate payments, so the master-only design was required to prevent duplicate charges and payouts from concurrent booking requests. |
+> | **Lesson** | For critical booking and payment writes, correctness must beat read availability: use row-level locks inside database transactions on a strongly consistent master, never rely on lagging replicas or caches for concurrency decisions, and never hold a database transaction open across a network call. |
+
+---
+
+## Hook — Two Guests, One Calendar, and a Race You Cannot See
+
+There is a moment in every booking system where the database holds its breath. Two requests arrive milliseconds apart, both asking the same question — is this property free for these dates? — and both receive the same answer: yes. That single word is the seed of a double booking, and no amount of extra servers will fix it. The stakes are not abstract. A double booking means a guest standing in a lobby at 11pm with nowhere to sleep, a host fielding an angry call, a support ticket climbing the queue, and a refund landing on the finance team's desk. Sound familiar? The instinct is to blame traffic spikes or slow hardware. The real culprit is usually a transaction boundary drawn in the wrong place. Keep that picture in mind, because the story of how to fix it starts with understanding exactly where the two requests collide.
+
+## Problem — When Check Availability and Book Are Two Different Universes
+
+Most teams model the booking flow as two innocent steps: check availability, then insert the booking. The gap between those steps is where trouble lives. This is the classic time-of-check to time-of-use problem — a transaction reads a value, decides based on it, and writes later, all while another transaction quietly changes the world in between. Under MVCC, each transaction sees a consistent snapshot of the data [6], which is wonderful for read performance and terrible for your assumptions if you forget that another writer can commit the instant after your snapshot was taken [3].
+
+The problem gets sharper when you add scale. Availability checks are read-heavy, so teams naturally push them to read replicas or a cache. But replicas lag, even if only for a few hundred milliseconds, and that lag is exactly long enough for a second guest to be told the dates are free. The cache tells the same polite lie. So developers reach for a lock — often locking the entire property row — which serializes every booking for that listing and turns a popular property into a hot row that melts under contention. Others try version columns and optimistic checks, only to discover that two transactions can still pass their checks and both write. The core question becomes unavoidable: how do you keep reads fast and honest while guaranteeing that two conflicting writes can never both succeed?
+
+## Real-World Case — Airbnb's Duplicate Payment Problem
+
+Airbnb's payments platform ran booking-related charges and host payouts across a large service-oriented architecture, and the failure mode was subtle. When a guest tapped Book, retries, timeouts, or a double-click could fire the same request multiple times, risking double-charging the guest or double-paying the host [1]. Notice that the trigger was not a database bug — it was the ordinary messiness of distributed systems, where the client never knows whether a request that timed out actually succeeded.
+
+The team's response is a masterclass in defensive design. They built a framework that classifies each response as retryable or non-retryable and safely replays requests on retry, so a repeated call resolves to the same logical outcome instead of charging twice [1]. To handle scale, they sharded by the high-cardinality idempotency key rather than spreading work across replicas randomly [1]. Perhaps the most striking detail: Airbnb reported that even seconds of replica lag could cause duplicate payments, so the master-only design was required to prevent duplicate charges and payouts from concurrent booking requests [1]. In other words, the team deliberately gave up read scale on the critical path because correctness could not tolerate stale copies. That single trade-off — replica reads for browsing, master reads for committing — is the intellectual heart of this entire problem, and it is where the technical deep dive begins.
+
+## Deep Dive — Isolation Levels, Locks, and the Cost of Being Wrong
+
+The database gives you a menu of guarantees, and each one trades safety for throughput. ACID sets the baseline contract: atomicity, consistency, isolation, and durability [2]. The interesting dial is isolation, because it decides how much concurrent weirdness you are willing to tolerate.
+
+| Isolation level | What it prevents | What it costs |
+| --- | --- | --- |
+| READ COMMITTED | dirty reads | phantoms and write skew still possible |
+| REPEATABLE READ | non-repeatable reads | write skew can slip through |
+| SERIALIZABLE | write skew and phantoms | retries under contention |
+
+Here is the plot twist many developers miss. SERIALIZABLE sounds like a heavy pessimistic lock, but in PostgreSQL it is implemented with Serializable Snapshot Isolation — an optimistic technique that lets transactions run in parallel and aborts the ones that would have produced a non-serializable outcome [8]. That is why the original answer can honestly combine SERIALIZABLE with optimistic concurrency control [4]. The database detects the conflict and asks you to retry, rather than blocking everyone up front.
+
+Layered on top, row-level locks matter for hot data. PostgreSQL's SELECT FOR UPDATE locks the selected rows for the duration of the transaction [5], which is perfect for pinning the exact calendar days a guest wants — not the entire property. You pair that with an idempotency key so a retried request collapses into one operation [7], and you read from the primary on the commit path so a lagging replica cannot hand out a stale yes. The model that emerges is read scale for browsing, strict serialization for committing, idempotency for retries, and bounded retries with backoff for the collisions that remain.
+
+## Workflow — From Tap to Confirmed Booking
+
+The sequence diagram below tells the whole story in one picture. Walk through it as a series of guardrails rather than a single lock:
+
+1. The guest app sends a booking request with an Idempotency-Key header, so a retry carries the same identity as the original call [10].
+2. The API reserves that key. If it already exists, the stored response is replayed and no new work happens [7].
+3. For a fresh key, the API opens a SERIALIZABLE transaction and issues SELECT FOR UPDATE against only the requested calendar rows [5].
+4. Inside the lock, it re-checks for overlapping confirmed bookings — the check and the write now share one atomic window.
+5. If the dates are free, it inserts the booking and commits; the unique idempotency key makes a duplicate insert a no-op.
+6. If the dates are taken, it rolls back and returns a clean 409 Conflict, which is a truthful answer rather than a silent failure.
+7. Only after commit does it invalidate or refresh the availability cache and let replicas catch up.
+
+The diagram makes the ordering explicit: identity first, lock second, write third, cache last. Get that order wrong and you reintroduce the exact race you were trying to eliminate.
+
+## Code Example — A Serializable, Idempotent Booking Function
+
+The code below turns the workflow into a function you could adapt for production. Three design choices carry the weight. First, the idempotency key is reused when the client supplies one, so retries collapse into a single logical booking. Second, the transaction runs at SERIALIZABLE isolation and re-checks overlap while holding row locks, closing the time-of-check to time-of-use gap. Third, serialization failures trigger exponential backoff with jitter, so colliding transactions do not retry in lockstep.
+
+A subtle but important detail: the insert uses ON CONFLICT on the idempotency key. That makes the database itself the final arbiter of duplicates, which is far more reliable than an application-level check that can race. When the insert returns no row, the function returns None, signaling that this was a replay and the caller should fetch the existing booking by key. The retry loop is bounded on purpose — a booking system should fail loudly with a conflict rather than hang forever under a traffic spike. Notice also that the lock is scoped to the requested date range, not the whole property, which is what keeps popular listings from becoming single-file queues.
+
+## Lessons Learned — What to Take Into Your Next Design Review
+
+The most important lesson is that correctness and availability are not enemies — they are negotiated at specific boundaries. Airbnb did not abandon replicas; it simply refused to let them decide whether money moves [1]. The same discipline applies to bookings: let replicas answer browse traffic, but send the commit path to a source of truth that cannot lie.
+
+Here are the takeaways worth carrying into your next design review:
+
+- Make every write idempotent. A unique key plus ON CONFLICT is cheaper than a reconciliation job, and it turns retries from a threat into a feature [7].
+- Put the check and the write in the same transaction. If they live in different requests or different services, you have already lost the race.
+- Lock the smallest thing that protects you. Date-range rows beat whole-property rows, which turn hot listings into bottlenecks.
+- Expect serialization failures and design for them. Bounded retries with exponential backoff and jitter are not optional polish; they are part of the algorithm [8].
+- Treat stale reads as a correctness bug on the commit path. Conditional writes exist precisely because the check must be atomic with the update [9].
+
+Battle scars to avoid: checking availability on a replica and writing to the primary; trusting a cache without invalidation on commit; locking a whole table because row scoping felt fiddly; and retrying without an idempotency key, which is how duplicate charges are born. Each of these looks reasonable in code review and fails only under concurrency — which is exactly when you cannot afford it.
+
+---
+
+## Booking Request Sequence
+
+```mermaid
+sequenceDiagram
+    participant G as Guest App
+    participant API as Booking API
+    participant IDEM as Idempotency Store
+    participant DB as PostgreSQL (primary)
+    participant REP as Read Replica
+
+    G->>API: POST /bookings (Idempotency-Key)
+    API->>IDEM: Reserve key
+    alt Key already used
+        IDEM-->>API: Replay stored response
+        API-->>G: 200 OK (same booking)
+    else New key
+        API->>DB: BEGIN SERIALIZABLE
+        API->>DB: SELECT ... FOR UPDATE (date rows)
+        API->>DB: Re-check overlapping bookings
+        alt Dates still free
+            API->>DB: INSERT booking (ON CONFLICT idempotency_key)
+            API->>DB: COMMIT
+            API->>IDEM: Store response
+            API-->>G: 201 Created
+        else Dates taken
+            API->>DB: ROLLBACK
+            API-->>G: 409 Conflict
+        end
+        API--)REP: Async cache invalidation / catch-up
+    end
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+So what should you do differently tomorrow? The next time you design a booking system, resist the urge to treat availability as a simple read. Draw the transaction boundary around the check and the write, scope your locks to the smallest unit that protects you, and make every write idempotent before you ship it. Airbnb's lesson is the memorable one to share with your team: even seconds of replica lag can duplicate a payment, so the commit path deserves a source of truth that never lies [1]. Correctness is not the enemy of availability — it is simply a boundary you choose deliberately. Get that boundary right, and the two guests tapping Book in the same second become a boring, well-handled conflict instead of a 3am incident.
+
+---
+
+## References
+
+1. [Airbnb incident report](https://medium.com/airbnb-engineering/avoiding-double-payments-in-a-distributed-payments-system-2981f6b070bb) — article
+2. [ACID — Wikipedia](https://en.wikipedia.org/wiki/ACID) — documentation
+3. [Snapshot isolation — Wikipedia](https://en.wikipedia.org/wiki/Snapshot_isolation) — documentation
+4. [Optimistic concurrency control — Wikipedia](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+5. [PostgreSQL SELECT documentation (FOR UPDATE locking clause)](https://www.postgresql.org/docs/current/sql-select.html) — documentation
+6. [Multiversion concurrency control — Wikipedia](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+7. [Idempotence — Wikipedia](https://en.wikipedia.org/wiki/Idempotence) — documentation
+8. [Serializability — Wikipedia](https://en.wikipedia.org/wiki/Serializability) — documentation
+9. [Amazon DynamoDB: Working with Items (conditional writes)](https://docs.aws.amazon.com/amazondynamodb/latest/developerguide/WorkingWithItems.html) — documentation
+10. [RFC 9110: HTTP Semantics (idempotent methods)](https://datatracker.ietf.org/doc/html/rfc9110) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

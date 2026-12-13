@@ -1,0 +1,183 @@
+---
+id: blog-1797204957921-your-git-commit-landed-your-cl
+title: Your Git Commit Landed. Your Cluster Never Got the Memo.
+slug: your-git-commit-landed-your-cluster-never-got-the-memo
+date: "2026-12-13"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["argocd", "flux", "declarative"]
+description: "How Cabify's Argo CD GitOps buckled at scale and the declarative vs imperative fix that restored a 100x speedup. Auto-sync, self-heal, App-of-Apps."
+question: "You're setting up GitOps for a microservices deployment. How would you configure ArgoCD to automatically sync changes from your Git repository to Kubernetes, and what's the difference between declarative and imperative approaches in this context?"
+sources:
+  - title: Cabify incident report
+    url: "https://tech.cabify.com/blog/engineering/making-argocd-100x-faster"
+    type: article
+  - title: Argo CD Automated Sync Policy documentation
+    url: "https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/"
+    type: documentation
+  - title: Kubernetes Declarative Object Configuration
+    url: "https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/"
+    type: documentation
+  - title: Kubernetes Imperative Object Management
+    url: "https://kubernetes.io/docs/tasks/manage-kubernetes-objects/imperative-command/"
+    type: documentation
+  - title: GitOps
+    url: "https://en.wikipedia.org/wiki/GitOps"
+    type: documentation
+  - title: Argo CD GitHub repository
+    url: "https://github.com/argoproj/argo-cd"
+    type: documentation
+  - title: Flux GitHub repository
+    url: "https://github.com/fluxcd/flux2"
+    type: documentation
+  - title: Kubernetes Controllers
+    url: "https://kubernetes.io/docs/concepts/architecture/controller/"
+    type: documentation
+  - title: Argo CD Cluster Bootstrapping (App-of-Apps)
+    url: "https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/"
+    type: documentation
+  - title: Kubernetes Kustomization
+    url: "https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | argocd, flux, declarative |
+
+It is every platform engineer's nightmare: you push a commit, the pipeline goes green, and then... nothing happens in the cluster. At ride-hailing company Cabify, that exact scenario unfolded after two years of runaway growth, when Git commits simply stopped reaching their testing clusters [1]. What began as a textbook GitOps rollout—one manifest monorepo, an Argo CD instance per cluster, and the App-of-Apps pattern—had quietly buckled under its own success. The fix that followed did not just rescue Cabify; it delivered roughly a 100x speedup and flowed straight back into the open-source Argo CD project [1]. Here is how declarative GitOps is supposed to work, how it failed, and how to wire it up so your Git repository stays the single source of truth.
+
+---
+
+> ### Real-World Case — Cabify
+>
+> In September 2022, ride-hailing company Cabify replaced its in-house CI/CD tool with GitOps on ArgoCD: a single Kubernetes-manifest monorepo as the source of truth, one ArgoCD instance per cluster, and the App-of-Apps pattern. It ran flawlessly at first, but after two years of exponential growth in applications and clusters, teams reported that Git commits were simply not showing up in their testing clusters.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Application changes stopped being reflected in target clusters, and repo-server logs showed GenerateManifest, GetRevisionMetadata and GetGitDirectories calls spiking to 15-50 minutes, with peaks near 3 hours. Profiling revealed the real culprit: for every application on every reconciliation, ArgoCD compressed the entire monorepo into a tar.gz and shipped it to the CMP plugin just to check whether plugin discovery was configured, forcing the plugin to decompress, recreate thousands of files on disk, run, and delete them. Disk writes hit ~3,000 ops/sec and 100+ MB/s, and horizontal scaling made it worse when multiple repo-servers shared a node. |
+> | **Solution** | The DevX team traced the bottleneck with pprof and upstreamed two fixes to Argo CD itself instead of working around it: a new CheckPluginConfiguration API so the repo-server can cheaply ask whether discovery is enabled without transferring the repo (PR #18053), and honoring the manifest-generate-paths annotation so only the application's relevant manifests are sent to the plugin instead of the whole monorepo (PR #19209). They deliberately rejected an admission-webhook workaround because it broke ArgoCD's IgnoreDifferences and ManagedFields handling and caused eternal reconciliation loops. |
+> | **Outcome** | GenerateManifest operations dropped from 15-50 minute spikes (and peaks near 3 hours) back to 15-24 seconds at p95, with production deployment lead time of 8.3-8.7 seconds for sample apps — a roughly 100x improvement. Reconciliation activity returned to a steady 40-130 sync/reconcile operations per 15 minutes, and the fixes were contributed back to the open-source Argo CD project. |
+> | **Lesson** | Declarative GitOps is not free: the reconciliation loop that enforces 'Git is the source of truth' is real code with real I/O costs, and in a monorepo 're-render everything per app' quietly becomes a disk-bound denial-of-service on yourself. The imperative-vs-declarative distinction also cuts both ways — hand-patching with kubectl hides drift, but naive declarative sync at scale can look just as broken until you profile the reconciler. |
+
+---
+
+## Hook — When the Source of Truth Stopped Being True
+
+Picture the scene: a platform team at a fast-growing ride-hailing company, a spotless Git monorepo, and dashboards showing Argo CD happily reconciling dozens of times an hour. Confidence was high. Then the growth curve did what growth curves do—it kept going—and the thing everyone trusted as the source of truth started to lag behind reality. Commits landed in Git, but the cluster did not care. No red alerts. No obvious crash. Just a slow, silent divergence that turns 'click to deploy' into 'wait, did that actually deploy?'
+
+The uncomfortable truth: GitOps is not a product you install once. It is a contract between your repository and your cluster, and that contract has to keep up with scale. Grab a coffee—this is the story of that contract breaking, and how to keep yours intact.
+
+## Problem — Two Realities and the Drift Between Them
+
+The promise of GitOps is seductive: the Git repository is the single source of truth, and a controller continuously reconciles the live cluster to match it [5]. No more snowflake clusters. No more 'works on my machine' configuration. But the promise hides a sharp edge. The moment humans can still run kubectl against a cluster, two realities exist—one in Git and one on the server—and they will drift.
+
+Imperative changes are the usual culprit: a quick hotfix at 2 a.m., a manual image bump to test a theory, a deleted pod that a deployment controller resurrects with a different spec [4]. Each one widens the gap between what Git says and what is actually running. The problem compounds at scale. More applications mean more manifests, more reconciliation loops, more chances for a controller to fall behind. At some point, the reconciliation queue itself becomes the bottleneck, and 'the commit did not show up' stops being a metaphor.
+
+So the real challenge has two halves: choose a paradigm that makes drift impossible by design, and configure the tooling so it stays fast as the surface area explodes.
+
+## Real-World Case — Cabify's 100x Argo CD Recovery
+
+Cabify lived both halves of this problem in public. In September 2022, the ride-hailing company replaced its in-house CI/CD tooling with GitOps on Argo CD: a single Kubernetes-manifest monorepo as the source of truth, one Argo CD instance per cluster, and the App-of-Apps pattern to bootstrap everything [1]. For a while it was the dream—clean, auditable, declarative.
+
+But exponential growth in applications and clusters over the next two years pushed the reconciliation pipeline past its limits. Teams began reporting that Git commits simply were not showing up in their testing clusters [1]. The controller had become the bottleneck: GenerateManifest operations that should take seconds were spiking to 15–50 minutes, with peaks approaching three hours [1].
+
+The fix was a deep optimization of how Argo CD caches and computes manifests. The payoff was dramatic: GenerateManifest dropped back to 15–24 seconds at p95, production deployment lead time for sample apps settled at 8.3–8.7 seconds, and reconciliation returned to a steady 40–130 sync/reconcile operations per 15 minutes—a roughly 100x improvement [1]. Even better, the fixes were contributed upstream to the open-source Argo CD project [1]. The lesson: declarative design is necessary but not sufficient. The engine that reconciles your desired state has to scale with it.
+
+## Deep Dive — Declarative vs Imperative, and Why Drift Wins
+
+Here is the core distinction that trips up even experienced engineers. The imperative approach tells Kubernetes what to do, step by step: run kubectl set image, delete a pod, scale a deployment [4]. The declarative approach tells Kubernetes what the world should look like and trusts a controller to get there [3]. GitOps lives entirely in the declarative camp, and Argo CD is a controller that continuously compares desired state (Git) with live state (the cluster) and reconciles the difference [2][8].
+
+| Dimension | Declarative (GitOps) | Imperative (kubectl) |
+|---|---|---|
+| Source of truth | Git repository [5] | Whoever ran the last command |
+| Audit trail | Every change is a commit | Shell history, if you are lucky |
+| Rollback | git revert, then reconcile | Re-run old commands from memory |
+| Drift | Detected and reverted automatically | Invisible until something breaks |
+| Collaboration | Pull requests and reviews | Slack messages and hope |
+| Failure mode | Slow reconciliation at scale | Silent divergence from intended state |
+
+The twist is that declarative does not mean 'no commands.' You still apply the Argo CD Application manifest with kubectl—but after that, all changes flow through Git [3]. Think of the Application CRD as the contract: it points at a repo, a path, and a destination cluster, and it declares how aggressive the reconciliation should be [2]. Self-healing is the part teams underestimate. With selfHeal enabled, Argo CD does not just notice drift—it reverts it, which means that clever manual hotfix gets undone the moment the next reconcile runs. That is either a safety net or a foot-gun, depending on whether your team understands the contract.
+
+## Workflow — Wiring the Reconciliation Loop
+
+With the mental model in place, the setup becomes a repeatable workflow rather than a pile of YAML. The Mermaid diagram below traces the loop: a commit lands in Git, the Application controller compares desired and live state, and the sync policy decides whether to act automatically or wait for a human.
+
+1. Store the desired state in Git—plain manifests, Helm charts, or Kustomize overlays [10].
+2. Create an Argo CD Application that references the repo, path, and target cluster [2].
+3. Enable automated sync with prune (remove resources deleted from Git) and selfHeal (revert manual drift).
+4. Set a health check interval—many teams start around 3 minutes [2].
+5. Bootstrap many Applications with the App-of-Apps pattern so one root Application manages the rest [9].
+6. Watch sync and health metrics; when reconciliation slows, that is your early warning that scale is outrunning the controller [1].
+
+Notice what is missing: no imperative step. The only human action is a Git commit. Everything else is the controller doing its job—until the controller itself becomes the job.
+
+## Code Example — The Contract, Then the Deliberate Breach
+
+The snippet below shows the declarative contract in action, then deliberately breaks it to reveal how self-healing responds. It uses the Argo CD CLI and kubectl, but the star of the show is the Application manifest.
+
+The first block applies an Application that watches a Git repo and enables automated prune plus selfHeal. The middle commands force a sync, gate on health for about the 3-minute window many teams configure, and check for drift. The final command is intentionally wrong: a raw kubectl image bump that bypasses Git. Watch what happens next—Argo CD snaps it back. That is the contract being enforced in real time.
+
+## Lessons Learned — Make the Cluster Obey the Repo
+
+Three takeaways make the difference between a GitOps setup that scales and one that quietly rots.
+
+🎯 Key Point: Declarative is a discipline, not a checkbox. If engineers can still kubectl into production, drift will happen—selfHeal just makes the cleanup automatic.
+
+⚠️ Watch Out: Reconciliation is a workload too. Cabify discovered that the controller's own performance becomes the bottleneck at scale [1]. Treat sync latency and queue depth as first-class SLIs, not afterthoughts.
+
+💡 Insight: Start with the App-of-Apps pattern early [9], keep manifests DRY with Kustomize or Helm [10], and prefer automated prune plus selfHeal for non-production clusters. For production, layer in sync windows or manual approval so the safety net does not become a surprise.
+
+So what should you do tomorrow? Audit who can run kubectl against your clusters, turn on selfHeal in at least one testing environment, and add a dashboard for reconciliation latency. Those three moves turn GitOps from a slogan into a contract your clusters actually honor. The line worth sharing with your team: your Git repository is only the source of truth if your cluster is forced to agree with it.
+
+---
+
+## GitOps Reconciliation Loop
+
+```mermaid
+flowchart TD
+    A[Developer commits to Git] --> B[(Git repo: desired state)]
+    B --> C{Argo CD Application}
+    C -->|reconcile loop| D[Compare desired vs live]
+    D -->|in sync| E[Healthy]
+    D -->|drift detected| F{Automated sync?}
+    F -->|yes: prune + selfHeal| G[Apply Git state]
+    F -->|no| H[Manual sync gate]
+    H --> G
+    G --> I[Kubernetes cluster]
+    I --> D
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're setting up GitOps for a microservices deployment. How would you configure ArgoCD to automatically sync changes from your Git repository to Kubernetes, and what's the difference between declarative and imperative approaches in this context?
+
+**A:** I'd configure ArgoCD by setting up a Git repository containing Kubernetes manifests or Helm charts, creating an Application CRD that points to the Git repository, enabling auto-sync with a health check interval of 3 minutes, and implementing self-healing to automatically revert any manual changes. The declarative approach involves defining the desired state in Git through YAML manifests, Helm charts, or Kustomize configurations, where ArgoCD continuously reconciles the actual state with the desired state. In contrast, the imperative approach uses kubectl commands to make direct changes to the cluster, bypassing the Git repository as the single source of truth.
+
+</details>
+
+## Conclusion
+
+The story starts and ends with trust. Cabify trusted their monorepo to be the source of truth, then watched it silently fall behind—until better caching and reconciliation brought it back to life with a roughly 100x speedup [1]. The difference between a happy GitOps story and a horror story is not the tool you pick; it is whether you treat Git as the contract and the controller as infrastructure you monitor. Set up your Application CRD, turn on automated sync and self-healing, then watch the thing that does the watching. Do that, and 'the commit did not show up' becomes a story you tell about someone else.
+
+---
+
+## References
+
+1. [Cabify incident report](https://tech.cabify.com/blog/engineering/making-argocd-100x-faster) — article
+2. [Argo CD Automated Sync Policy documentation](https://argo-cd.readthedocs.io/en/stable/user-guide/auto_sync/) — documentation
+3. [Kubernetes Declarative Object Configuration](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/declarative-config/) — documentation
+4. [Kubernetes Imperative Object Management](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/imperative-command/) — documentation
+5. [GitOps](https://en.wikipedia.org/wiki/GitOps) — documentation
+6. [Argo CD GitHub repository](https://github.com/argoproj/argo-cd) — documentation
+7. [Flux GitHub repository](https://github.com/fluxcd/flux2) — documentation
+8. [Kubernetes Controllers](https://kubernetes.io/docs/concepts/architecture/controller/) — documentation
+9. [Argo CD Cluster Bootstrapping (App-of-Apps)](https://argo-cd.readthedocs.io/en/stable/operator-manual/cluster-bootstrapping/) — documentation
+10. [Kubernetes Kustomization](https://kubernetes.io/docs/tasks/manage-kubernetes-objects/kustomization/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

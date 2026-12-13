@@ -1,0 +1,224 @@
+---
+id: blog-1797204850013-your-partitions-are-fine-your-
+title: "Your Partitions Are Fine. Your Query Plan Isn't: The 100M-Row Postgres Mystery"
+slug: your-partitions-are-fine-your-query-plan-isn-t-the-100m-row-postgres-mystery
+date: "2026-12-13"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "A 100M-row partitioned Postgres query is still slow. Learn to read EXPLAIN, verify partition pruning, and design composite indexes that actually get used."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: GitLab incident report
+    url: "https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/ci_data_decay/pipeline_partitioning/"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Routine Vacuuming"
+    url: "https://www.postgresql.org/docs/current/routine-vacuuming.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: pg_stat_statements"
+    url: "https://www.postgresql.org/docs/current/pgstatstatements.html"
+    type: documentation
+  - title: "Wikipedia: B-tree"
+    url: "https://en.wikipedia.org/wiki/B-tree"
+    type: documentation
+  - title: "Wikipedia: Database index"
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+GitLab's CI/CD Postgres cluster was buckling under tables measured in terabytes, and the pager did not care that the data was technically partitioned [1]. By 2022, ci_builds had grown to roughly 3.5 TB with a ~1 TB index, while routine reads and maintenance turned into S1 incidents [1]. Now shrink that picture down: a 100M-row events table, partitioned by date, and a query for a single month that still crawls. The partition strategy looks right on paper, so why is Postgres still touching everything?
+
+---
+
+> ### Real-World Case — GitLab
+>
+> By 2022 GitLab's CI/CD Postgres cluster was buckling under enormous tables: `ci_builds` was roughly 3.5 TB with a ~1 TB index and `ci_builds_metadata` ~1.8 TB, with the CI dataset spanning tens of terabytes. These oversized tables triggered repeated S1/S2 production incidents—write spikes, 10+ minute transactions, and replica buffer-read storms—and made even simple reads and routine maintenance slow and risky.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Speed up date-range/time-window queries over multi-terabyte, time-decaying tables without moving data out of Postgres, and avoid the counterintuitive trap that simply partitioning a table does not reduce the work a query performs. |
+> | **Solution** | GitLab adopted PostgreSQL declarative partitioning for its largest CI tables using a logical `partition_id` tied to time windows via a routing table. Crucially, they recognized that partition pruning only helps when queries filter on the partition key, so they built query analyzers to detect queries that hit the routing table without a `partition_id` predicate and rewrote ORM queries, joins, updates, and deletes to include it—verifying plans and pruning behavior with raw SQL/EXPLAIN. Keeping partitions small also shrank per-partition indexes and turned retention into cheap whole-partition drops. |
+> | **Outcome** | GitLab capped the runaway growth of `ci_builds` (growth to the original partition stopped in December 2023 as writes moved to new partitions), reduced index-maintenance and autovacuum pressure that had caused S1 incidents, made retention O(1) via partition drops instead of mass deletes, and by July 2025 had partitioning globally available with automatic partition creation across installations—all on tables that had exceeded 3.5 TB. |
+> | **Lesson** | Partitioning is a contract with your query patterns: if the WHERE clause omits the partition key, PostgreSQL scans every partition and the table can get slower, not faster. Teams must inspect EXPLAIN for pruning (a handful of partitions under Append, not all of them) and make the partition key a first-class part of every hot query path. |
+
+---
+
+## Hook — The Query That Should Be Fast
+
+Your phone lights up at 2 a.m. because the events dashboard is timing out. The table is partitioned by event_date. The query filters on event_date. The index exists. Everything should be fast.
+
+Then you run EXPLAIN (ANALYZE, BUFFERS) and see the truth: an Append node with dozens of subplans, sequential scans on partitions that have nothing to do with January, and a sort that spills to disk. The query is not slow because Postgres is bad at partitioning. It is slow because the plan is doing far more work than you assumed.
+
+That gap between what you believe the planner is doing and what it actually does is where most 100M-row performance bugs live. The fix is rarely more hardware. It is almost always a missing detail in the plan — and the detail is usually visible if you know where to look.
+
+## Problem — Partitioning Is Not a Performance Guarantee
+
+Partitioning is sold as a magic switch: split by date, and queries only touch the relevant slices [2]. In practice, pruning is a negotiation between your SQL, your statistics, and the planner's runtime settings. Lose any one of them and the database quietly falls back to scanning more than it should.
+
+The usual suspects:
+
+- **The predicate does not match the partition key.** Filtering on created_at when the table is partitioned by event_date forces every partition to be considered [2].
+- **A function wraps the partition key.** WHERE date_trunc('month', event_date) = ... defeats pruning because the planner cannot map the expression to partition bounds.
+- **Generic prepared-statement plans.** With many partitions, a cached generic plan may skip runtime pruning and touch more partitions than a custom plan would.
+- **Missing or misordered indexes.** A single-column index on event_date narrows the rows but still leaves the status filter to a heap scan.
+- **Sorts and aggregates that spill.** Even after pruning, ORDER BY or GROUP BY on unindexed columns can push work to disk.
+
+At 100M rows, every one of these mistakes is multiplied by partition count. The query does not just get slower; it gets slower in a way that is hard to see until you read the plan node by node. Sound familiar?
+
+## Real-World Case — GitLab's Terabyte CI Tables
+
+GitLab lived this at a scale that makes a 100M-row table look modest. By 2022, the CI/CD Postgres cluster was carrying ci_builds at roughly 3.5 TB with a ~1 TB index, plus ci_builds_metadata at ~1.8 TB, across a CI dataset spanning tens of terabytes [1].
+
+The symptoms will feel familiar to anyone who has nursed a large partitioned table:
+
+- Repeated S1 and S2 production incidents triggered by write spikes.
+- Transactions running 10+ minutes.
+- Replica buffer-read storms as reads fanned out across oversized relations.
+- Routine maintenance and autovacuum becoming slow and risky [1].
+
+The turnaround was not a single heroic index. GitLab capped runaway growth by moving writes to new partitions, stopping growth of the original ci_builds partition in December 2023 [1]. That reduced index-maintenance and autovacuum pressure, and it made retention O(1): dropping a partition instead of running a mass delete. By July 2025, partitioning was globally available with automatic partition creation across installations, all on tables that had exceeded 3.5 TB [1].
+
+The lesson is sharp: partitioning buys you manageability, not automatic speed. You still have to verify that the planner is pruning and that indexes match the access pattern.
+
+## Deep Dive — Reading the Plan Like a Detective
+
+Reading an EXPLAIN plan for a partitioned table is a skill of its own. Start at the top and ask three questions in order: did pruning happen, did an index do the work, and did anything sort or aggregate expensively [3].
+
+**1. Partition pruning.** Look for an Append or Merge Append node and count the subplans. If the query filters one month but the plan shows every partition, pruning failed. PostgreSQL can prune at plan time or run time; the latter depends on the plan mode and the predicates [2]. EXPLAIN (ANALYZE) shows actual rows per partition, which is the ground truth.
+
+**2. Index utilization.** A Seq Scan on a partition that survived pruning is a red flag. A Bitmap Index Scan can be fine for medium selectivity, but for a tight date range plus a status filter, a composite index usually wins [4]. Column order matters: put the equality column first when it is highly selective, or the range column first when the range is the dominant filter. Test both; do not guess.
+
+**3. Expensive sorts and aggregates.** An external merge sort means work_mem was exhausted and the sort hit disk. A HashAggregate with high spill batches tells the same story. Sometimes the fix is an index that provides order; sometimes it is more memory for the session; sometimes it is rewriting the query to filter earlier.
+
+Here is the trade-off table that matters:
+
+| Strategy | What it fixes | What it costs |
+|---|---|---|
+| Composite index on (event_date, status) | Range filter plus equality filter | Extra write amplification and index bloat |
+| CLUSTER on the composite index | Locality for range scans | Rewrites the table, takes an exclusive lock, and does not stay clustered [5] |
+| BRIN on event_date | Tiny index for naturally ordered partitions | Only useful when physical order correlates with the column |
+| More partitions | Smaller maintenance windows | More planning overhead and more subplans to prune |
+| Higher work_mem | Sorts and hash aggregates that spill | Memory pressure under concurrency |
+
+💡 **Insight:** Partitioning and indexing solve different problems. Partitioning limits how much data the planner considers; indexing limits how much data the executor touches inside each partition. You usually need both.
+
+⚠️ **Watch Out:** CLUSTER is not a one-time gift. New writes land wherever there is free space, so the table drifts back toward randomness [5]. Treat clustering as a periodic maintenance job, not a permanent state.
+
+🔥 **Hot Take:** If a query filters on date and one or two other columns, a single-column date index is often worse than no index at all once the partition count grows. It gives the planner a false sense of selectivity while the heap still gets hammered.
+
+## Workflow — From Slow Query to Verified Plan
+
+The fix follows a loop, not a checklist. The diagram below shows the decision path; each step maps to a concrete EXPLAIN output you can inspect.
+
+1. **Reproduce with real parameters.** Run EXPLAIN (ANALYZE, BUFFERS, VERBOSE) with the actual date range and filter values. Cached plans and estimated costs lie; actual buffers do not [3].
+2. **Confirm pruning.** Count the partitions in the Append node and compare them to the ones that should match the predicate. If the count is wrong, fix the predicate or the partition key before touching indexes [2].
+3. **Inspect access paths.** For each surviving partition, check whether it is a Seq Scan, Index Scan, or Bitmap Heap Scan. Correlate actual rows with the filter selectivity.
+4. **Find the expensive operators.** Look for external merge sorts, high-batch hash aggregates, and loops with high actual time. These are your next targets.
+5. **Design the composite index.** Match column order to the query: range column and equality columns, then verify with EXPLAIN that the index is chosen [4].
+6. **Build it safely.** Use CREATE INDEX CONCURRENTLY in production, then run ANALYZE so the planner has fresh statistics [4].
+7. **Consider clustering or BRIN.** Cluster only when range locality matters and you can afford the rewrite; otherwise evaluate a BRIN index for append-only date data [5].
+8. **Close the loop.** Re-run the same EXPLAIN, compare buffers and timing, and track the query with pg_stat_statements so regressions surface early [7].
+
+The mermaid diagram in this article traces exactly this loop, from the slow query to the verified plan. Skip a step and you are guessing; follow it and you are diagnosing.
+
+## Code Example — A Repeatable Diagnosis Script
+
+Theory is cheap. The script below turns the workflow into repeatable commands you can run against staging or production with the right connection string.
+
+It captures the real plan with buffers, inspects partition bounds, builds the composite index concurrently, refreshes statistics, and re-checks the plan. Notice that every step produces evidence you can compare before and after, which is the difference between tuning and hoping.
+
+Run the CREATE INDEX CONCURRENTLY step during low traffic even though it does not block writes, because it still consumes I/O. Keep the CLUSTER line commented until you have a maintenance window; it takes an exclusive lock and rewrites the table [5].
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+**Partitioning is not a performance guarantee.** It is a manageability tool that also enables pruning. GitLab's experience shows the operational payoff: O(1) retention and lower maintenance pressure, not a free pass on query tuning [1].
+
+**Read the plan before you add an index.** Many developers add a date index, see no change, and conclude that Postgres is broken. The plan usually shows the real problem: pruning failed, a sort spilled, or the filter column was not in the index [3].
+
+**Column order is a design decision.** A composite index on (event_date, status) and one on (status, event_date) are different tools. Test with real selectivity. Equality-first helps when status is highly selective; range-first helps when the date window dominates [4].
+
+**Battle scars to avoid:**
+
+- Wrapping the partition key in a function and wondering why pruning stopped.
+- Creating indexes without ANALYZE, then blaming the planner.
+- Running CLUSTER on a busy table and locking writes for the duration [5].
+- Forgetting that autovacuum and index bloat get worse as partition count grows [6].
+- Trusting estimated costs instead of actual buffers and rows.
+
+**Pro tip:** Keep a saved EXPLAIN query for your top ten slow queries and re-run it after every schema change. pg_stat_statements makes the shortlist; EXPLAIN makes the diagnosis [7].
+
+🎯 **Key Point:** The fastest query is the one that touches the fewest partitions and the fewest pages. Everything else is commentary.
+
+---
+
+## Query Optimization Flow
+
+```mermaid
+flowchart TD
+  A[Slow query on 100M-row partitioned table] --> B[Run EXPLAIN ANALYZE BUFFERS]
+  B --> C{Partitions pruned?}
+  C -- No --> D[Fix predicate, partition key, or plan mode]
+  C -- Yes --> E{Index used?}
+  E -- No --> F[Add composite index on date plus filter columns]
+  E -- Yes --> G{Expensive Sort or Hash?}
+  G -- Yes --> H[Reorder index columns, raise work_mem, or cluster]
+  G -- No --> I[Check bloat, statistics, and autovacuum]
+  D --> J[Re-run EXPLAIN and compare buffers]
+  F --> J
+  H --> J
+  I --> J
+  J --> K[Ship and monitor with pg_stat_statements]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+GitLab did not escape its CI data problem with a clever index. It escaped by changing how data was partitioned and retained, then making that pattern automatic across installations [1]. Your 100M-row table may be smaller, but the same discipline applies.
+
+Tomorrow, do three things: run EXPLAIN (ANALYZE, BUFFERS) on the slow query, count the partitions it actually touched, and check whether the index matches the predicate column by column. If pruning is broken, fix the query or the partition key. If pruning works but the plan still hurts, design the composite index around the real access pattern and verify it with actual buffers.
+
+The memorable insight: partitioning decides how much data the planner considers; indexes decide how much data the executor touches. Confuse the two, and you will spend the night staring at a plan that looks fine and a dashboard that says otherwise.
+
+---
+
+## References
+
+1. [GitLab incident report](https://handbook.gitlab.com/handbook/engineering/architecture/design-documents/ci_data_decay/pipeline_partitioning/) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: Routine Vacuuming](https://www.postgresql.org/docs/current/routine-vacuuming.html) — documentation
+7. [PostgreSQL Documentation: pg_stat_statements](https://www.postgresql.org/docs/current/pgstatstatements.html) — documentation
+8. [Wikipedia: B-tree](https://en.wikipedia.org/wiki/B-tree) — documentation
+9. [Wikipedia: Database index](https://en.wikipedia.org/wiki/Database_index) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
