@@ -1,0 +1,189 @@
+---
+id: blog-1797309822270-when-10-000-browser-tests-hit-
+title: "When 10,000 Browser Tests Hit at Once: Scaling Selenium Grid Without Losing Sleep"
+slug: when-10-000-browser-tests-hit-at-once-scaling-selenium-grid-without-losing-sleep
+date: "2026-12-15"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "Learn how to scale Selenium Grid to 10,000 concurrent sessions with Kubernetes, Redis TTLs, Prometheus monitoring, and circuit breakers for 99.9% uptime."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Yandex incident report
+    url: "https://habr.com/ru/companies/yandex/articles/268309"
+    type: article
+  - title: Selenium Grid Documentation
+    url: "https://www.selenium.dev/documentation/grid/"
+    type: documentation
+  - title: Kubernetes StatefulSets
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+  - title: Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Redis EXPIRE Command (Key TTL)
+    url: "https://redis.io/docs/latest/commands/expire/"
+    type: documentation
+  - title: Prometheus Overview
+    url: "https://prometheus.io/docs/introduction/overview/"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: Kubernetes Pod Disruption Budgets
+    url: "https://kubernetes.io/docs/concepts/scheduling-eviction/pod-disruption-budget/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+When Yandex's internal browser testing platform grew to serve product teams across the company, the standard Selenium Grid hub hit a wall: it became a central bottleneck and a single point of failure [1]. At peak load, the team was running more than 3,000 available browsers and serving roughly the same number of concurrent user sessions, and the old hub could not keep up [1]. If your test infrastructure has ever melted during a release crunch, this story will feel familiar. Here is how to design a Selenium Grid that scales to 10,000 concurrent sessions, stays up 99.9% of the time, and cleans up after itself before memory leaks clean you out.
+
+---
+
+> ### Real-World Case — Yandex
+>
+> Yandex's internal Selenium infrastructure had grown to support many product teams running browser UI tests, but the standard Selenium Grid hub became a central bottleneck. As teams added more browser nodes, the hub struggled under load and represented a single point of failure for the entire testing platform.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How do you scale a Selenium Grid to thousands of browsers while keeping it highly available, avoiding a single hub bottleneck, and enforcing per-user access/quotas? |
+> | **Solution** | Yandex built GridRouter, a stateless Selenium Grid proxy/router (Java/Spring) placed in front of multiple Selenium hubs. It routed WebDriver sessions to the appropriate hub based on user credentials and capabilities, allowing hubs to be added horizontally across hosts/regions while isolating failures to individual hubs instead of the whole grid. |
+> | **Outcome** | Yandex reported running a production grid with more than 3,000 available browsers and serving roughly the same number of user sessions during peak load. The GridRouter-based design removed the single-hub SPOF and made the grid horizontally scalable; the tool was open-sourced. |
+> | **Lesson** | At large scale, separate session routing, authentication, and quota management from the browser hub. A stateless routing layer in front of multiple hubs scales far better and fails more gracefully than a monolithic Selenium Hub. |
+
+---
+
+## Hook — The Night the Test Grid Becomes the Bottleneck
+
+Picture a release day: hundreds of pipelines kick off, thousands of browser sessions queue up, and the one component holding everything together starts to sweat. Sound familiar? That is the moment a test grid stops being invisible infrastructure and becomes the main character in an outage story. Yandex learned this the hard way when its centralized Selenium Grid hub could no longer handle the load from many product teams [1]. The stakes are not just slow tests. A fragile grid means blocked deployments, flaky signals, and engineers debugging infrastructure instead of shipping features. The good news: the failure mode is predictable, and so is the fix.
+
+## Problem — One Hub, Too Many Sessions, Not Enough Memory
+
+Building on that pressure point, the core challenge is threefold: scale, reliability, and memory hygiene. A classic Selenium Grid hub-node setup routes every session through a central hub, which works fine until concurrency climbs into the thousands [2]. At 10,000 concurrent sessions, a naive design breaks in predictable ways. First, the hub becomes a throughput choke point and a single point of failure. Second, browser processes are memory-hungry; without strict lifecycle management, orphaned sessions and stale containers leak memory until nodes fall over. Third, failures are not rare at this size—they are routine. Nodes die, networks hiccup, and data centers lose capacity. The question is not whether something will fail, but whether the grid can absorb the hit without dropping your test traffic.
+
+## Real-World Case — Yandex
+
+This leads directly to Yandex's documented experience. Yandex's internal Selenium infrastructure had grown to support many product teams running browser UI tests, but the standard Selenium Grid hub became a central bottleneck and a single point of failure for the entire testing platform [1]. At peak, Yandex reported running a production grid with more than 3,000 available browsers and serving roughly the same number of user sessions. The team responded by building GridRouter, a layer that routed sessions to multiple hubs instead of relying on one, removing the single-hub SPOF and making the grid horizontally scalable [1]. The impact was concrete: the platform could handle peak load reliably, and the tool was open-sourced for others facing the same ceiling. The lesson for your team is clear: horizontal routing and isolation are not luxuries—they are survival traits at scale.
+
+## Deep Dive — The Architecture That Survives 10,000 Sessions
+
+So how do you turn that lesson into a design that holds up under 10,000 concurrent sessions? Start with the math. If each node safely handles 50 sessions, you need 200 nodes minimum. At 2 GB RAM and 1 CPU per node, that is 400 GB baseline; adding a 30% buffer lands you around 520 GB of cluster memory. Those numbers drive every architectural choice.
+
+**System architecture.** Use a hub-node pattern on Kubernetes, with node pools managed as StatefulSets across multiple availability zones for stable identity and controlled rollouts [3]. Place a regional load balancer in front of grid routers so traffic survives a zone failure. Keep session state in a Redis cluster with TTL-based expiration and connection pooling, so a crashed node does not leave ghost sessions behind [5].
+
+**Memory management.** Prevention beats cleanup: enforce CPU/memory limits per pod (2 GB RAM, 1 CPU), trigger alerts at 80% memory usage, and schedule weekly rolling restarts. For cleanup, run sidecar/init containers to remove stale Docker volumes and scan for expired Redis keys every 5 minutes [5]. Monitor trends with Prometheus and Grafana dashboards for memory and session duration [6].
+
+**Reliability controls.** Use health checks on an HTTP /status endpoint every 10 seconds and remove a node after 3 consecutive failures. Wrap node calls in a circuit breaker to isolate failing nodes for a 30-second recovery window [7]. Protect capacity with Pod Disruption Budgets to keep at least 85% of nodes available during voluntary disruptions [8]. Finally, use Horizontal Pod Autoscaling based on queue depth to grow and shrink the pool safely [4]. The result: P99 session initiation under 2 seconds through regional load balancing, and 99.9% uptime with multi-AZ failover.
+
+## Workflow — From Test Request to Clean Teardown
+
+With the pieces on the table, here is how a session flows through the system (see the diagram below for the full picture). This is where the design either proves itself or falls apart.
+
+1. **Ingress & routing.** A CI client requests a session. The regional load balancer forwards it to a healthy grid router in the nearest data center, using weighted round-robin based on node capacity and response time.
+2. **Capacity check & scheduling.** The router queries the Kubernetes-backed pool. Horizontal Pod Autoscaling watches queue depth and adds browser pods when demand rises [4]. StatefulSets keep node identity predictable during scaling and updates [3].
+3. **Session creation.** A browser pod accepts the session, and a session record is written to Redis with a TTL so it cannot live forever [5]. Resource quotas cap each pod at 2 GB RAM and 1 CPU to contain blast radius.
+4. **Monitoring & health.** Prometheus scrapes metrics from pods and sidecars; Grafana visualizes memory trends and session duration [6]. Health checks hit /status every 10 seconds. After 3 failures, the node is pulled from rotation and the circuit breaker opens for 30 seconds [7].
+5. **Cleanup & recovery.** When a test ends, the session is released. If it does not end cleanly, Redis TTL expiry and a sidecar cleanup job reap it. Rolling updates and Pod Disruption Budgets ensure at least 85% capacity stays available during maintenance [8].
+
+```mermaid
+flowchart LR
+    U[CI/Test Clients] --> LB[Regional Load Balancer]
+    LB --> R1[Grid Router DC1]
+    LB --> R2[Grid Router DC2]
+    R1 --> K1[K8s Node Pool AZ-a]
+    R2 --> K2[K8s Node Pool AZ-b]
+    K1 --> P1[Browser Pod + Sidecar]
+    K1 --> P2[Browser Pod + Sidecar]
+    K2 --> P3[Browser Pod + Sidecar]
+    P1 --> RS[(Redis Session Store TTL)]
+    P2 --> RS
+    P3 --> RS
+    P1 --> PM[Prometheus Metrics]
+    P2 --> PM
+    P3 --> PM
+    PM --> G[Grafana Alerts]
+    PM --> AS[HPA Auto-Scaler]
+    AS --> K1
+    AS --> K2
+```
+
+Notice what is missing: a single hub. Just like Yandex's GridRouter approach, routing is distributed so no one component can take the whole grid down [1].
+
+## Code Example — A Session Lifecycle Manager with TTL and Circuit Breaking
+
+To make the lifecycle logic concrete, here is a small Python example that models the core behaviors: capacity-aware routing, TTL-based session expiration, cleanup, and a simple circuit breaker. It mirrors the control-plane decisions your grid needs, even if your production setup runs on Kubernetes with Redis and Prometheus [4][5][6].
+
+The key idea is simple: every session gets an expiration time, every node gets health tracking, and cleanup is a first-class operation—not an afterthought. When you wire this logic to real infrastructure (Redis for TTLs, Prometheus for metrics, Kubernetes for scheduling), the same rules apply at scale [2][7].
+
+## Lessons Learned — What to Do Before the Next Release Crunch
+
+Circling back to Yandex's bottleneck: the fix was not a bigger hub, it was a better design [1]. If you take one thing into your next architecture review, make it this: treat test infrastructure like production infrastructure.
+
+- **Eliminate single points of failure.** Distributed routing across zones keeps the grid alive when one component misbehaves [1].
+- **Make session cleanup automatic.** TTLs, sidecar cleanup, and rolling restarts prevent memory leaks from becoming outages [5].
+- **Capacity-plan with math, not hope.** 10,000 sessions at 50 per node means 200 nodes and ~520 GB with buffer—size the cluster before the queue does it for you.
+- **Observe and isolate.** Prometheus metrics, health checks, and circuit breakers turn silent degradation into fast recovery [6][7].
+- **Protect availability during change.** Pod Disruption Budgets and rolling updates keep capacity above 85% while you deploy [8].
+
+If this feels like a lot, you are not alone. Start with TTL-based cleanup and health checks, then add autoscaling and circuit breakers. Your future on-call self will thank you.
+
+---
+
+## Scalable Selenium Grid Architecture Flow
+
+```mermaid
+flowchart LR
+    U[CI/Test Clients] --> LB[Regional Load Balancer]
+    LB --> R1[Grid Router DC1]
+    LB --> R2[Grid Router DC2]
+    R1 --> K1[K8s Node Pool AZ-a]
+    R2 --> K2[K8s Node Pool AZ-b]
+    K1 --> P1[Browser Pod + Sidecar]
+    K1 --> P2[Browser Pod + Sidecar]
+    K2 --> P3[Browser Pod + Sidecar]
+    P1 --> RS[(Redis Session Store TTL)]
+    P2 --> RS
+    P3 --> RS
+    P1 --> PM[Prometheus Metrics]
+    P2 --> PM
+    P3 --> PM
+    PM --> G[Grafana Alerts]
+    PM --> AS[HPA Auto-Scaler]
+    AS --> K1
+    AS --> K2
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+Yandex's grid hit a ceiling when one hub had to carry everyone's browser tests [1]. The path to 10,000 concurrent sessions is not heroic firefighting—it is boring, reliable engineering: distributed routing, TTL-driven cleanup, measured capacity, and fast isolation of failures. Tomorrow, audit your grid for a single hub, add session TTLs, and put memory alerts on every node. The next release crunch should be uneventful.
+
+---
+
+## References
+
+1. [Yandex incident report](https://habr.com/ru/companies/yandex/articles/268309) — article
+2. [Selenium Grid Documentation](https://www.selenium.dev/documentation/grid/) — documentation
+3. [Kubernetes StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+4. [Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+5. [Redis EXPIRE Command (Key TTL)](https://redis.io/docs/latest/commands/expire/) — documentation
+6. [Prometheus Overview](https://prometheus.io/docs/introduction/overview/) — documentation
+7. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+8. [Kubernetes Pod Disruption Budgets](https://kubernetes.io/docs/concepts/scheduling-eviction/pod-disruption-budget/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

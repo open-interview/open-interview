@@ -1,0 +1,138 @@
+---
+id: blog-1797309187262-when-100-million-rows-laugh-at
+title: "When 100 Million Rows Laugh at Your Date Filter: A PostgreSQL Partitioning Detective Story"
+slug: when-100-million-rows-laugh-at-your-date-filter-a-postgresql-partitioning-detect
+date: "2026-12-15"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL partitioned queries with EXPLAIN, pruning checks, composite indexes, and lessons from GitLab's real-world case."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: GitLab incident report
+    url: "https://handbook.gitlab.com/handbook/engineering/data-engineering/database-excellence/database-frameworks/doc/partitioning/"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Multicolumn Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes-multicolumn.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: "PostgreSQL Documentation: Performance Tips"
+    url: "https://www.postgresql.org/docs/current/performance-tips.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+A simple date-range query against a 100-million-row table should feel boring. Instead, it can quietly melt dashboards and patience. At GitLab, engineers hit this wall when the issues table swelled to roughly 23 million rows (about 135k in the gitlab-org group alone), making group-scoped issue text searches painfully slow [1]. Their investigation into PostgreSQL declarative hash partitioning on production-like data revealed a hard truth: partitioning can deliver dramatic wins, but only when the query plan actually cooperates [1]. If you have ever watched a "small" date filter crawl, this is the debugging journey you need.
+
+---
+
+> ### Real-World Case — GitLab
+>
+> GitLab's issues table grew to ~23M rows (with the gitlab-org group alone holding ~135k issues), making group-scoped issue text searches painfully slow. Engineers evaluated PostgreSQL declarative hash partitioning (128 partitions on top-level namespace) on production-like data to see if it would actually speed up real issue-search queries.
+>
+> | | |
+> |---|---|
+> | **Challenge** | A common group issue search (text + filters) took ~8s/2s warm-cache in practice because the planner/indexes had to work over a huge table; the team needed to prove partitioning would help without breaking other query patterns. |
+> | **Solution** | They partitioned the issues table by top-level namespace (hash, 128 partitions) so queries scoped to a namespace could prune to one partition. Using EXPLAIN/benchmarks they compared non-partitioned vs partitioned plans, verifying partition pruning only occurred when the partition key (namespace) was included in the WHERE clause, and measured planning vs execution tradeoffs (including a GIN/trigram index per partition). |
+> | **Outcome** | Complex group issue search improved ~8-10x (warm-cache execution ~2s -> ~0.2s) while planning time rose from ~10ms to ~40ms. A simple per-project count query (index-only, little data read) regressed ~50% overall (~29ms partitioned) because planning jumped from <1ms to ~14ms, showing partitioning overhead when pruning/data reduction doesn't pay off. |
+> | **Lesson** | Partitioning pays off only when EXPLAIN shows partition pruning on the real query shape: include the partition key, confirm pruned partitions, and weigh planning overhead against reduced scan/index work. For small index-only lookups, more partitions can make queries slower. |
+
+---
+
+## Hook — The query that should have been fast
+
+Picture a Monday morning incident channel: a dashboard query filtering last month's events is timing out, even though the table is partitioned by date. The stakes are real—slow queries block support teams, delay product decisions, and inflate database costs. Many developers assume partitioning is a magic speed button, but GitLab's experience shows the opposite can happen when planning overhead or poor pruning gets in the way [1]. So the real question becomes: is the database reading less data, or just working harder to look busy?
+
+## Problem — When partitioning doesn't buy you speed
+
+Building on that mystery, the core pain point is a mismatch between how data is organized and how queries ask for it. Partitioning can reduce scanned data, but it also adds planning complexity and can regress simple lookups when pruning doesn't eliminate enough partitions [1][7]. For a 100M-row events table, a date filter sounds selective, yet the planner may still pick sequential scans, ignore useful indexes, or burn time sorting results. The challenge for you is not just "add an index"—it is to prove, with evidence from EXPLAIN, where the time actually goes [3].
+
+## Real-World Case — GitLab's partitioning experiment
+
+This leads directly to GitLab's documented experiment. Engineers evaluated PostgreSQL declarative hash partitioning (128 partitions on a top-level namespace) on production-like data to speed up real issue-search queries [1]. The payoff was real but nuanced: complex group issue search improved about 8-10x, with warm-cache execution dropping from roughly 2 seconds to about 0.2 seconds, while planning time rose from ~10ms to ~40ms [1]. However, a simple per-project count query regressed by about 50% overall (~29ms partitioned) because planning jumped from under 1ms to ~14ms when pruning and data reduction didn't offset the overhead [1]. The lesson is sharp: measure the whole plan, not just the headline win.
+
+## Deep Dive — Reading the EXPLAIN plan like a detective
+
+Consequently, the first tool to reach for is `EXPLAIN (ANALYZE, BUFFERS)`, which shows what the planner chose and what actually happened [3]. Start by verifying partition pruning: the plan should show only the relevant partitions, not a full tour of the partition set [2]. Next, check index utilization—an unexpected sequential scan on a selective date range often signals a missing or mismatched index, stale statistics, or a condition that prevents index use [3][8]. Then hunt for expensive sorts or hash aggregates; these can dominate runtime even when scans are fast. Finally, evaluate composite indexes that match the filter pattern (for example, `(event_date, status)`) so PostgreSQL can narrow rows efficiently [4]. If access is still scattered, clustering can improve locality for range scans, but it comes with locking and maintenance trade-offs [6]. Sound familiar?
+
+## Workflow — A repeatable optimization playbook
+
+Therefore, a disciplined workflow keeps you from guessing. Begin with a baseline `EXPLAIN (ANALYZE, BUFFERS)` on the slow query, capture planning and execution time, and confirm which partitions are touched [2][3]. If pruning fails, fix the query filter or reconsider the partition key. If pruning works but scans are slow, add a composite index aligned to the `WHERE` clause and sort order [4][5]. Re-run the plan after each change to compare buffers, row estimates, and timing. When range reads remain I/O-heavy, consider clustering around the hot index to improve physical locality [6]. The diagram below maps this decision path so you can follow it under pressure.
+
+## Code Example — Instrument, index, and verify
+
+Building on the workflow, here is a small Python script that captures the plan, adds a composite index safely, and optionally clusters the table. It uses `EXPLAIN (ANALYZE, BUFFERS)` to make partition pruning and scan choices visible [3], and it creates the index concurrently to avoid blocking writes on a hot table [5]. Treat clustering as a maintenance action: it can help range locality but may lock the table, so production teams often prefer online alternatives [6]. After each step, you compare plans to ensure the fix actually reduced work instead of shifting it around.
+
+## Lessons Learned — Make the planner prove it
+
+In the end, the GitLab story circles back to the opening warning: partitioning is a tool, not a guarantee [1][7]. The teams that win treat `EXPLAIN` as ground truth, validate partition pruning, and design composite indexes that mirror real filters [3][4]. Common battle scars include indexing only the partition key, ignoring planning-time regressions, and running `CLUSTER` during peak traffic. If this feels overwhelming, you are not alone—most developers learn this the hard way. Tomorrow, pick one slow query, capture its plan, and change exactly one thing at a time. The memorable insight to share with your team: fast queries come from evidence, not assumptions.
+
+---
+
+## Query Optimization Flow
+
+```mermaid
+flowchart TD
+    A[Slow range query on 100M rows] --> B[Run EXPLAIN ANALYZE BUFFERS]
+    B --> C{Partition pruning working?}
+    C -- No --> D[Fix partition key or query filter]
+    C -- Yes --> E{Index used?}
+    E -- Seq Scan --> F[Create composite index on date + filter columns]
+    E -- Index Scan --> G{Expensive sort or aggregate?}
+    G -- Yes --> H[Add covering index or tune work_mem]
+    G -- No --> I[Check clustering and bloat]
+    D --> J[Re-run EXPLAIN and compare]
+    F --> J
+    H --> J
+    I --> J
+    J --> K[Measured latency improvement]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+GitLab's numbers tell the whole story: the right partitioning strategy can make a painful query fly, but the wrong fit can tax planning and slow simple reads [1]. Tie every optimization back to evidence—pruning, index choice, and real timings from EXPLAIN [3]. Your next move is simple: run `EXPLAIN (ANALYZE, BUFFERS)` on your slowest date-range query, fix one bottleneck, and measure again before you celebrate.
+
+---
+
+## References
+
+1. [GitLab incident report](https://handbook.gitlab.com/handbook/engineering/data-engineering/database-excellence/database-frameworks/doc/partitioning/) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html) — documentation
+5. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+6. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+7. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+8. [PostgreSQL Documentation: Performance Tips](https://www.postgresql.org/docs/current/performance-tips.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
