@@ -1,0 +1,185 @@
+---
+id: blog-1797391995235-when-partitioning-isn-t-enough
+title: "When Partitioning Isn't Enough: A PostgreSQL Query Rescue Story"
+slug: when-partitioning-isn-t-enough-a-postgresql-query-rescue-story
+date: "2026-12-16"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL partitioned queries with EXPLAIN, pruning checks, composite indexes, and ANALYZE, inspired by Hatchet's real incident."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Hatchet incident report
+    url: "https://hatchet.run/blog/postgres-partitioning"
+    type: article
+  - title: Partition (database)
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: Query plan
+    url: "https://en.wikipedia.org/wiki/Query_plan"
+    type: documentation
+  - title: Database index
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+  - title: B-tree
+    url: "https://en.wikipedia.org/wiki/B-tree"
+    type: documentation
+  - title: Query optimization
+    url: "https://en.wikipedia.org/wiki/Query_optimization"
+    type: documentation
+  - title: PostgreSQL source repository
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Hatchet repository
+    url: "https://github.com/hatchet-dev/hatchet"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+Picture this: Hatchet, a Postgres-backed durable task queue handling hundreds of millions of tasks per day, rolled out time-based range partitioning to tame runaway table growth [1]. A few days later, the win turned into a warning—partitioned queries slowed under production load, CPU spiked, and latency crept past 20ms. The fix was deceptively simple: manually running `ANALYZE` on the parent partitioned tables restored healthy plans and brought latency back to normal milliseconds [1]. If a 100M-row PostgreSQL table partitioned by date is still slow on a date-range filter, Hatchet's experience is the perfect debugging map.
+
+---
+
+> ### Real-World Case — Hatchet
+>
+> Hatchet, a Postgres-backed durable task queue, rolled out time-based range partitioning for high-volume tables (e.g., v1_task and v1_task_event) to handle hundreds of millions of tasks per day and avoid bloat/deletion pain from a single large table. A few days after rollout, partitioned queries started degrading under production load.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Queries on partitioned tables that joined on compound keys suddenly became 10x slower (from a few milliseconds to >20ms), causing database load spikes to 300+ active sessions (from ~<30 baseline) and threatening throughput. |
+> | **Solution** | They reproduced the issue and inspected EXPLAIN ANALYZE on a representative JOIN against partitioned tables filtered by (id, inserted_at). The plan showed catastrophic misestimates (row estimates off by ~6,100,000x/18,000x), pushing the planner toward bad join/scan choices; attempts to force better partition pruning in planning didn’t help. The fix was to run ANALYZE on the partitioned parent tables (not just child partitions), because autovacuum analyzes partitions but does not maintain parent-table statistics. |
+> | **Outcome** | After manually running ANALYZE on the parent partitioned tables, the bad plans disappeared and the rollout issues were resolved; query latency returned from >20ms spikes to normal millisecond behavior and the active-session/CPU spike incident cleared. |
+> | **Lesson** | For partitioned Postgres tables, always check EXPLAIN (ANALYZE, BUFFERS) for row-estimate blowups and pruning behavior, but also verify parent-table statistics. Partition pruning alone isn’t enough if planner stats are missing; schedule ANALYZE on partition parents (especially after partition churn) alongside proper partition-key filters and indexes. |
+
+---
+
+## Hook — The Query That Ignored the Shortcut
+
+A date-partitioned table promises a clean deal: query a narrow time window, scan only relevant partitions, and move on [2]. But in production, that promise can quietly break. You run a query with a tidy `WHERE event_date BETWEEN ...` filter, expect a quick hop through a few partitions, and instead watch the database grind. Sound familiar?
+
+This is where the tension starts. The table is already partitioned, the hardware looks fine, and yet latency spikes. The real mystery is not "Is PostgreSQL slow?" but "Why is the planner making a bad choice?" [3]. That question pulls the investigation forward.
+
+## Problem — When 100M Rows Hide in Plain Sight
+
+The core pain is deceptive performance. Partitioning reduces the amount of data that should be scanned, but it does not guarantee the planner will choose the right path [2]. On a 100M-row table, a small planning mistake becomes a big runtime bill.
+
+Building on the hook, the usual suspects are clear: partition pruning may not be working, indexes may be ignored in favor of sequential scans, and expensive sorts or hash aggregates may be chewing through memory and CPU [3][6]. For developers, the stakes are practical: slow dashboards, delayed jobs, and rising infrastructure cost. The challenge is to prove what the planner is doing, not what you hope it is doing.
+
+## Real-World Case — Hatchet's Partitioning Wake-Up Call
+
+This leads to the real-world case that frames everything. Hatchet partitioned high-volume tables like `v1_task` and `v1_task_event` to handle massive daily throughput and avoid bloat from one giant table [1][8]. The rollout initially made sense: time-based range partitioning is a natural fit for time-series workload patterns [2].
+
+However, a few days after rollout, partitioned queries degraded under production load. The incident was not caused by missing partitions or broken SQL; it was caused by planner behavior. After manually running `ANALYZE` on the parent partitioned tables, bad plans disappeared, query latency returned from >20ms spikes to normal millisecond behavior, and the active-session/CPU spike cleared [1]. The lesson: fresh structure without fresh statistics can mislead the optimizer.
+
+## Deep Dive — Reading the EXPLAIN Plan Like a Detective
+
+Consequently, the first tool to reach for is `EXPLAIN (ANALYZE, BUFFERS)`. It shows the actual plan, real timing, and I/O behavior, not just estimates [3]. Start with partition pruning: confirm only the expected partitions appear. If many partitions remain, the filter may not align with the partition key, or the planner lacks confidence.
+
+Next, check scan strategy. A sequential scan on a large partition can be a red flag when a selective index should exist [4]. Then look for expensive nodes: sorts, hash aggregates, and large row misestimates. These often point to stale or missing statistics, which can distort cost-based decisions [6].
+
+Finally, evaluate index design. A composite B-tree index on `(event_date, status)` can match a query that filters by date range and status, letting the engine narrow rows faster [4][5]. But indexing is not magic: if the predicate order, selectivity, or sort requirements do not match, the planner may still walk another road. The deep insight is simple: optimization is a conversation between data layout, statistics, and query shape [6].
+
+## Workflow — A Step-by-Step Debugging Path
+
+Building on that analysis, here is a repeatable workflow you can apply under pressure. The Mermaid diagram below maps the decision path from slow query to verified fix.
+
+1. **Reproduce with EXPLAIN ANALYZE BUFFERS**: Capture the real plan and timing [3].
+2. **Verify pruning**: Ensure only relevant date partitions are scanned [2].
+3. **Inspect access paths**: Look for seq scans where an index should help [4].
+4. **Hunt expensive operators**: Flag sorts, hash aggregates, and bad row estimates [6].
+5. **Fix the shape**: Add a composite index aligned to the filter pattern, and consider clustering for correlated range access [4][5].
+6. **Refresh stats**: Run `ANALYZE` (especially after partition changes) so the planner sees reality [1].
+7. **Re-measure**: Compare plans before and after; keep the win only if the numbers agree.
+
+```mermaid
+flowchart TD
+    A[Slow date-range query on partitioned table] --> B{Partition pruning active?}
+    B -- No --> C[Check partition key and WHERE clause alignment]
+    B -- Yes --> D{Index used or seq scan?}
+    C --> D
+    D -- Seq scan --> E[Create composite index on date + filter columns]
+    D -- Index used --> F{Expensive sort/hash or bad estimates?}
+    E --> G[Run ANALYZE on parent table]
+    F -- Yes --> H[Review stats, clustering, and plan costs]
+    F -- No --> I[Check buffers, I/O, and row estimates]
+    H --> G
+    I --> G
+    G --> J[Re-run EXPLAIN ANALYZE BUFFERS]
+    J --> K[Latency back to normal]
+```
+
+This workflow turns panic into process. Each step either explains the slowdown or eliminates a dead end.
+
+## Code Example — Prove the Fix, Don't Guess It
+
+Now it is time to make the diagnosis concrete. The commands below follow the same path: inspect the plan, add an index that matches the predicate, refresh statistics, and optionally cluster for better range locality. Notice how the workflow mirrors Hatchet's lesson: structure helps, but planner statistics seal the deal [1][7].
+
+Use this pattern when a date-range query on a partitioned table feels slower than it should. The goal is not to throw indexes at the problem; the goal is to align partitioning, indexing, and statistics with the query your app actually runs [2][4].
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+So what should stick after the pager goes quiet? First, treat `EXPLAIN (ANALYZE, BUFFERS)` as ground truth, not a last resort [3]. Second, remember that partitioning is a physical layout strategy, not an automatic performance guarantee [2]. Third, keep statistics fresh—Hatchet's incident shows how a missing `ANALYZE` can make a good schema look bad [1].
+
+Here are the battle scars to avoid:
+- **Assuming pruning works**: Always verify which partitions are scanned.
+- **Adding indexes blindly**: Match the composite index to the real filter and sort pattern [4][5].
+- **Ignoring row estimates**: Wildly wrong estimates often mean stale stats, not "bad Postgres."
+- **Skipping the re-check**: A fix is only real when the new plan and latency confirm it [6].
+
+If this feels overwhelming, you are not alone. Most teams learn this the hard way once. The upside is that the next slow query becomes a puzzle with a known solution path.
+
+---
+
+## Query Debugging Flow
+
+```mermaid
+flowchart TD
+    A[Slow date-range query on partitioned table] --> B{Partition pruning active?}
+    B -- No --> C[Check partition key and WHERE clause alignment]
+    B -- Yes --> D{Index used or seq scan?}
+    C --> D
+    D -- Seq scan --> E[Create composite index on date + filter columns]
+    D -- Index used --> F{Expensive sort/hash or bad estimates?}
+    E --> G[Run ANALYZE on parent table]
+    F -- Yes --> H[Review stats, clustering, and plan costs]
+    F -- No --> I[Check buffers, I/O, and row estimates]
+    H --> G
+    I --> G
+    G --> J[Re-run EXPLAIN ANALYZE BUFFERS]
+    J --> K[Latency back to normal]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+When a partitioned 100M-row table feels slow, resist the urge to guess. Check pruning, read the plan, align the index to the query, and refresh statistics. Hatchet's story proves a small diagnostic step can undo a big production slowdown [1]. Tomorrow, make EXPLAIN ANALYZE plus ANALYZE your default first response before touching anything else.
+
+---
+
+## References
+
+1. [Hatchet incident report](https://hatchet.run/blog/postgres-partitioning) — article
+2. [Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+3. [Query plan](https://en.wikipedia.org/wiki/Query_plan) — documentation
+4. [Database index](https://en.wikipedia.org/wiki/Database_index) — documentation
+5. [B-tree](https://en.wikipedia.org/wiki/B-tree) — documentation
+6. [Query optimization](https://en.wikipedia.org/wiki/Query_optimization) — documentation
+7. [PostgreSQL source repository](https://github.com/postgres/postgres) — documentation
+8. [Hatchet repository](https://github.com/hatchet-dev/hatchet) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
