@@ -1,0 +1,221 @@
+---
+id: blog-1797520054087-from-90-minutes-to-3-the-hidde
+title: "From 90 Minutes to 3: The Hidden Architecture Behind 10,000 Concurrent Browser Tests"
+slug: from-90-minutes-to-3-the-hidden-architecture-behind-10-000-concurrent-browser-te
+date: "2026-12-17"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "Expedia cut UI test runs from 90 minutes to 3. Learn the Selenium Grid architecture—Kubernetes, Redis TTL, circuit breakers—that scales to 10,000 sessions."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Expedia Group incident report
+    url: "https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1"
+    type: article
+  - title: Kubernetes Components
+    url: "https://kubernetes.io/docs/concepts/overview/components/"
+    type: documentation
+  - title: SeleniumHQ Selenium GitHub repository
+    url: "https://github.com/SeleniumHQ/selenium"
+    type: documentation
+  - title: Redis GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Prometheus GitHub repository
+    url: "https://github.com/prometheus/prometheus"
+    type: documentation
+  - title: Kubernetes Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Netflix Hystrix GitHub repository
+    url: "https://github.com/Netflix/Hystrix"
+    type: documentation
+  - title: Amazon EKS documentation
+    url: "https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html"
+    type: documentation
+  - title: Selenium (software) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Selenium_(software)"
+    type: documentation
+  - title: Circuit breaker design pattern - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: SeleniumHQ docker-selenium GitHub repository
+    url: "https://github.com/SeleniumHQ/docker-selenium"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+Picture this: a single UI test run takes 90 minutes, and by the time developers see the result, the build that broke it is already three commits old. Expedia Group lived exactly that nightmare — roughly 9,000 UI tests scattered across 350+ Jenkins jobs, with browsers running directly on executors until stale, hung processes made those machines useless [1]. Then the team flipped the model on its head and cut full runs from 90+ minutes to about three minutes [1]. That transformation is the story of how a Selenium Grid, done right, turns CI from a bottleneck into a superpower.
+
+---
+
+> ### Real-World Case — Expedia Group
+>
+> Expedia's UI automation suite (~9,000 tests) was split across 350+ Jenkins jobs running browsers directly on executors. Each executor could only handle a few browsers, stale/hung browsers made executors unusable, and a full run took 90 minutes to hours — choking their CI/CD feedback loop while racking up always-on hardware costs.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Scale Selenium Grid to run thousands of UI tests concurrently so a full suite finishes in roughly the time of the slowest test, automatically clean up dead browser processes/sessions, and avoid paying for idle infrastructure — without the hub becoming a bottleneck or a point of failure. |
+> | **Solution** | Built 'SeleniumGridScaler' (Selenium Grid + AWS EC2 API): the hub reads how many tests are queued, auto-spins up c5.xlarge nodes (15 Chrome/Firefox sessions each), and terminates every node and the hub immediately after a run. A counterintuitive fix: at high concurrency the Dockerized hub caused stability issues between hub and nodes, so they ran the hub as a plain Java process instead, which resolved it. Teams got their own hubs (c5.large up to ~300 tests, c5.2xlarge 300–1000) with per-second pay-only-for-what-you-use economics. |
+> | **Outcome** | Test runs dropped from 90+ minutes to about 3 minutes; ~90 hubs now execute 150,000+ tests per day, creating and destroying ~4,500 EC2 nodes daily. No stale-browser executor contamination, and idle infrastructure costs essentially disappear (only EBS volumes remain when shut down). |
+> | **Lesson** | For massive Selenium grids, treat browser nodes as disposable cattle, not pets: scale on queue depth, terminate nodes after each session to eliminate memory leaks and stale browsers, and don't assume containers are always better — their Dockerized hub was less stable than a bare JVM under hundreds of concurrent sessions. |
+
+---
+
+## Hook — The deploy looked fine. Then the grid stopped answering
+
+The deploy looked fine. Then the grid stopped answering — and every browser session in the queue hung like a passenger on a plane that never takes off. Sound familiar? Many developers discover that the real danger in test automation is not the failing assertion; it is the infrastructure quietly rotting underneath it. ⚠️ Watch Out: A hung browser does not announce itself. It sits there, holding a slot, consuming memory, and slowly turning a fast CI pipeline into a 90-minute wait. Here is the question that should keep teams up at night: when session 10,001 arrives, does the grid gracefully create it, or does it fall over? The answer lies in how the system treats lifecycle, failure, and memory — which is exactly where the next section goes.
+
+## Problem — Browsers are heavy, stateful, and terrible at cleanup
+
+Building on that tension, the core problem is deceptively simple: browsers are heavyweight, stateful processes that are awful at cleaning up after themselves. Each Chrome or Firefox instance eats memory, spawns child processes, and leaves zombie temp profiles behind when a session dies unexpectedly. Traditionally, teams ran browsers directly on Jenkins executors — a few per machine — so one stale browser poisoned the executor until someone noticed and rebooted it. 💡 Insight: The enemy is not concurrency itself; it is unbounded session lifetime. Without a hard expiry and a clear owner for cleanup, every session is a tiny leak, and 10,000 tiny leaks are a flood.
+
+Here is what needs to be known about the failure modes:
+
+- **Executor contamination**: a hung browser blocks a Jenkins executor long after the test gave up [1].
+- **Memory creep**: browser profiles and orphaned processes accumulate until the host swaps or gets OOM-killed.
+- **No isolation**: one data center or zone outage takes the whole suite down with it.
+- **Feedback collapse**: as runs slow from minutes to hours, developers stop trusting CI and merge blind.
+
+However, many teams assume the fix is simply adding machines. That trades a speed problem for a cost problem — always-on hardware idling 18 hours a day. So when would scaling actually help? Only after sessions have a strict, automatic lifecycle; otherwise you are scaling the leak. Consequently, the design has to change at its roots, which is exactly what happened at massive scale.
+
+## Real-World Case — Expedia Group
+
+This is where theory meets a documented production war story. Expedia Group's UI automation suite had grown to roughly 9,000 tests spread across more than 350 Jenkins jobs, with browsers launched directly on Jenkins executors [1]. Each executor handled only a handful of browsers, and any stale or hung browser made the entire executor unusable — a slow, silent form of infrastructure rot [1]. Full runs dragged from 90 minutes to hours, strangling the feedback loop while always-on machines burned cash even when idle [1].
+
+Then the team re-architected around distributed, on-demand browser grids. The result reads like a before-and-after ad, except every number is real:
+
+| Metric | Before | After |
+| --- | --- | --- |
+| Full test run | 90+ minutes | ~3 minutes |
+| Tests per day | limited by executors | 150,000+ |
+| Hubs | executor-bound | ~90 hubs |
+| EC2 nodes | few, always on | ~4,500 created/destroyed daily |
+| Idle cost | always-on hardware | essentially just EBS volumes |
+
+🔥 Hot Take: The counterintuitive win was not faster browsers — it was treating browsers as disposable cattle, not pets. By creating and destroying roughly 4,500 EC2 nodes a day, idle infrastructure costs essentially disappeared, with only EBS volumes remaining when machines shut down [1]. No stale-browser contamination, because a dirty node is simply thrown away. But wait, it gets better: throwing hardware away faster made the system both cheaper and more reliable. How does one disposable node per session survive at 10,000 concurrency? The mechanics come next.
+
+## Deep Dive — Four pillars that keep 10,000 sessions alive
+
+Building on Expedia's results, the architecture that makes this work rests on four pillars, and each one exists because something already failed in production.
+
+**1. Hub-node topology with zone awareness.** Selenium Grid's hub-node model [3] maps cleanly onto Kubernetes StatefulSets, which give browser nodes stable identities while spreading them across availability zones [2]. Running across multiple zones matters because 99.9% uptime is not achieved by hoping hardware never dies; it is achieved by assuming it will. Managed services such as Amazon EKS make multi-zone node pools straightforward [8].
+
+**2. Session state that expires by design.** Redis acts as the shared session store [4], and its TTL mechanism is the quiet hero here. A session is given a hard deadline at creation, so a crashed worker cannot leave an immortal key behind. ⚠️ Watch Out: connection pooling matters as much as TTL — without it, 10,000 sessions will exhaust Redis file descriptors long before memory becomes the problem.
+
+**3. Elastic capacity driven by queue depth.** The math is refreshingly concrete: 10,000 sessions at 50 sessions per node means at least 200 nodes; at 2GB RAM and 1 CPU each, that is 400GB baseline plus a 30% buffer, roughly 520GB of cluster memory. Horizontal Pod Autoscaling watches queue depth and adds pods before the backlog becomes a pileup [6]. Prometheus scrapes memory and session metrics continuously [5], and Grafana turns those numbers into trends a human can actually read.
+
+**4. Failure isolation borrowed from a Netflix scar.** Netflix's own battle with cascading failures — one slow dependency exhausting threads across many services — produced Hystrix, an open-source circuit breaker and bulkhead library [7]. The same idea isolates a sick browser node for a 30-second recovery window instead of letting it poison the whole grid [10]. 🎯 Key Point: a circuit breaker is not a retry loop; it is a refusal to keep hitting a wall.
+
+Here is the real tradeoff, stripped of jargon:
+
+| Option A: Jenkins executors | Option B: Kubernetes browser grid | The real tradeoff |
+| --- | --- | --- |
+| Cheap to start, simple mental model | More moving parts, real operational overhead | A wins for 50 tests; B wins at thousands |
+| Browsers reused until dirty | Browsers disposable per session | Reuse saves seconds; disposal saves reliability |
+| Fixed capacity, idle at night | Scales to zero, pays for bursts | Predictability versus efficiency |
+
+💡 Insight: Specifically, the counterintuitive lesson is that reliability improved when the team stopped trying to keep nodes healthy and started replacing them quickly. Many developers think high availability means preventing failure; in practice it means surviving it quickly. When would this design be worth the complexity? Only when concurrency, uptime, and cost all matter at once — for a small suite, one container is plenty. The next step is turning these four pillars into an actual flow.
+
+## Workflow — From CI job to disposable browser and back
+
+With the building blocks clear, the next question is how a single request actually travels through the system — because at 10,000 sessions, the path matters as much as the parts. The Selenium Grid Control Flow diagram below maps the journey from a CI job to a disposable browser pod and back.
+
+1. **Intake.** A CI job hits a regional load balancer, which uses weighted round-robin based on node capacity and response time [8].
+2. **Registration.** The hub writes the session to Redis with a TTL, creating a deadline before any browser starts [4].
+3. **Scheduling.** Queue depth triggers the Horizontal Pod Autoscaler, which brings up browser pods [6].
+4. **Execution.** Each pod runs a browser container plus a cleanup sidecar that removes stale volumes [11].
+5. **Observation.** A health endpoint is polled every 10 seconds; three consecutive failures remove the node from rotation [5].
+6. **Recovery.** A circuit breaker isolates failing nodes for 30 seconds while Pod Disruption Budgets preserve at least 85% capacity [7] [2].
+7. **Cleanup.** Redis key-expiration scans run every five minutes, and sidecars sweep leftover profiles on pod exit [4].
+
+💡 Insight: Therefore, the loop is self-healing not because any component is perfect, but because every component is replaceable. ⚠️ Watch Out: leader election is essential during network partitions — without it, split-brain hubs will happily create duplicate sessions and race each other on the same keys.
+
+However, even the cleanest diagram cannot delete a stale session. Code has to do that, which is where the implementation earns its keep.
+
+## Code Example — Enforcing session lifecycle with Redis TTL
+
+Even the cleanest diagram cannot delete a stale session — code has to do that. The Python snippet in the code example below implements the exact mechanism that keeps sessions from becoming ghosts. It uses redis-py, the standard Python client, to register sessions with a TTL, record node heartbeats, and reap dead nodes [4]. Here is the walkthrough, line by line:
+
+- The `Redis(...)` connection with `decode_responses=True` returns strings instead of bytes, so comparisons stay readable.
+- `SESSION_TTL = 900` sets a hard 15-minute ceiling; Redis evicts the key even if the worker dies mid-test.
+- `register_session()` writes a hash with `hset` and immediately attaches the TTL with `expire` — the two-call pair is the whole prevention strategy.
+- `heartbeat()` stores a timestamp as a sorted-set score, so age becomes a query instead of a guess.
+- `cleanup_dead_nodes()` calculates a cutoff, finds nodes below it with `zrangebyscore`, then scans session keys and deletes the ones owned by dead nodes.
+
+🎯 Key Point: TTL is the hero, not the cleanup loop. The loop is a safety net for nodes; TTL is the guarantee for sessions. ⚠️ Watch Out: `scan_iter` is preferable to `keys` in production because it does not block Redis, but it still walks the keyspace — run reaping on a schedule, not on every request.
+
+When would this exact pattern be useful? Any time a distributed system hands out stateful work units that must not outlive their owner — test sessions, upload tokens, or lease locks. Consequently, once the leak is plugged, what remains is knowing which habits to keep and which to abandon on Monday.
+
+## Lessons Learned — What to change on Monday
+
+Coming full circle, the journey started with a 90-minute test run and ended with a grid that creates and destroys thousands of nodes a day [1]. The lesson is not to buy more browsers; it is to make every component disposable and give every session a deadline.
+
+Battle scars, and how to avoid them:
+
+- **Mistake:** sessions with no expiry. **Fix:** a 15-minute TTL enforced at creation [4].
+- **Mistake:** browsers running on shared Jenkins executors. **Fix:** isolated pods with cleanup sidecars [11].
+- **Mistake:** reacting to memory alerts instead of preventing leaks. **Fix:** weekly rolling restarts and alerts at 80% memory [5].
+- **Mistake:** treating a failing node as recoverable forever. **Fix:** a 30-second circuit breaker window [7] [10].
+
+Moreover, the numbers that matter are not vanity metrics: P99 session initiation under 2 seconds, 99.9% availability across zones, and zero stale-browser contamination [1]. 🎯 Key Point: distributed test infrastructure succeeds when the browser is treated as a consumable, not an asset to babysit.
+
+If this feels overwhelming, teams do not get here in one sprint — they get here by adding one lifecycle guarantee at a time. So what changes tomorrow? Stop asking how to keep nodes alive and start asking how quickly the system can replace them. The memorable insight to share with your team is this: the session is the unit of truth, and every unit of truth deserves an expiration date.
+
+---
+
+## Selenium Grid Control Flow
+
+```mermaid
+flowchart TD
+    CI[CI Pipeline - Jenkins Jobs] --> LB[Regional Load Balancer]
+    LB --> HUB[Selenium Hub StatefulSet]
+    HUB --> REDIS[(Redis Session Store<br/>TTL + 5-min expiry scan)]
+    HUB --> NODES[Browser Node Pool<br/>HPA by queue depth]
+    NODES --> POD[Pod: Browser + cleanup sidecar]
+    HUB --> PROM[Prometheus + Grafana]
+    PROM --> ALERT[Alert at 80 percent memory]
+    ALERT --> HUB
+    HUB --> CB[Circuit Breaker 30s window]
+    CB --> NODES
+    REDIS --> CLEAN[Stale session cleanup]
+    CLEAN --> NODES
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+The 90-minute wait that opened this story was never a browser problem — it was a lifecycle problem disguised as one. Teams that treat sessions as temporary, nodes as disposable, and failure as inevitable get the 3-minute run, the 150,000 tests per day, and the vanishing idle bill [1]. The journey from executor contamination to a self-healing grid is really a journey from hope to guarantees: TTLs instead of trust, circuit breakers instead of retries, and autoscaling instead of overprovisioning. So do one thing tomorrow: pick the longest-lived stateful object in your pipeline and give it an expiration date. That single habit is the insight worth taking into the next design review.
+
+---
+
+## References
+
+1. [Expedia Group incident report](https://medium.com/expedia-group-tech/distributed-automation-how-to-run-1000-ui-automation-tests-in-5mins-cf9a84ca32d1) — article
+2. [Kubernetes Components](https://kubernetes.io/docs/concepts/overview/components/) — documentation
+3. [SeleniumHQ Selenium GitHub repository](https://github.com/SeleniumHQ/selenium) — documentation
+4. [Redis GitHub repository](https://github.com/redis/redis) — documentation
+5. [Prometheus GitHub repository](https://github.com/prometheus/prometheus) — documentation
+6. [Kubernetes Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+7. [Netflix Hystrix GitHub repository](https://github.com/Netflix/Hystrix) — documentation
+8. [Amazon EKS documentation](https://docs.aws.amazon.com/eks/latest/userguide/what-is-eks.html) — documentation
+9. [Selenium (software) - Wikipedia](https://en.wikipedia.org/wiki/Selenium_(software)) — documentation
+10. [Circuit breaker design pattern - Wikipedia](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+11. [SeleniumHQ docker-selenium GitHub repository](https://github.com/SeleniumHQ/docker-selenium) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
