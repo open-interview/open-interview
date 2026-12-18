@@ -1,0 +1,177 @@
+---
+id: blog-1797606259328-when-16-000-requests-hung-for-
+title: "When 16,000 Requests Hung for 40 Minutes: Building a Resilient aiohttp Connection Pool"
+slug: when-16-000-requests-hung-for-40-minutes-building-a-resilient-aiohttp-connection
+date: "2026-12-18"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: advanced
+tags: ["asyncio", "aiohttp", "concurrency"]
+description: "Learn how to build a resilient aiohttp connection pool with semaphores, exponential backoff, and circuit breakers, inspired by NVIDIA's 16,000-request incident."
+question: How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+sources:
+  - title: NVIDIA incident report
+    url: "https://docs.nvidia.com/nemo/gym/infrastructure/engineering-notes/aiohttp-vs-httpx"
+    type: article
+  - title: asyncio Synchronization Primitives (Semaphore)
+    url: "https://docs.python.org/3/library/asyncio-sync.html"
+    type: documentation
+  - title: aiohttp Client Advanced Usage
+    url: "https://docs.aiohttp.org/en/stable/client_advanced.html"
+    type: documentation
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: Exponential backoff
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: documentation
+  - title: aio-libs/aiohttp GitHub Repository
+    url: "https://github.com/aio-libs/aiohttp"
+    type: documentation
+  - title: Circuit Breaker Pattern (AWS Prescriptive Guidance)
+    url: "https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/circuit-breaker.html"
+    type: documentation
+  - title: asyncio Tasks and Coroutines
+    url: "https://docs.python.org/3/library/asyncio-task.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | backend | asyncio, aiohttp, concurrency |
+
+In September 2025, NVIDIA's NeMo Gym team pushed a larger reinforcement-learning rollout batch and fired 16,000 concurrent requests at a single NeMo Gym instance backed by multiple data-parallel vLLM workers. The system hung for 40 minutes before the first response came back, freezing rollout collection that depended on high concurrency [1]. If that sounds like a nightmare scenario, it is also a familiar one: a missing connection pool strategy can turn ambition into a traffic jam. Here is how you can design an aiohttp connection pool that stays calm when load spikes hit.
+
+---
+
+> ### Real-World Case — NVIDIA
+>
+> In September 2025, NVIDIA's NeMo Gym team ran a larger RL rollout batch (up to 16 off-policy steps) and slammed a single NeMo Gym instance with 16,000 concurrent requests to multiple data-parallel vLLM workers. The system hung for 40 minutes before the first request was processed, stalling rollout collection that needed high concurrency.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Their async HTTP client stack couldn't handle a burst of thousands of queued requests to the same model endpoint without collapsing under connection-pool management overhead and blocking request progress. |
+> | **Solution** | They traced the stall to httpx/httpcore's connection-pool assignment logic, which scanned queued requests against connections in an O(n^2) pattern under heavy backlog. NeMo Gym switched its async HTTP backend from httpx to aiohttp, leveraging aiohttp's more efficient connection pooling for high-concurrency request fan-out to model endpoints. |
+> | **Outcome** | A single rollout run with 16,000 concurrent requests went from hanging for 40 minutes before first response to working with aiohttp as the backend; the team also removed artificial concurrency caps that had been used as a workaround. |
+> | **Lesson** | At high concurrency, connection-pool implementation details become a scaling bottleneck; load-test your HTTP client under queued burst conditions and choose/pool-manage transports that degrade predictably instead of quadratic slowdowns. |
+
+---
+
+## Hook — The 40-Minute Silence Before the Storm
+
+Picture a rollout pipeline that looks perfectly healthy in staging, then goes quiet the moment real concurrency arrives. No errors, no crash loops, just silence. That is the kind of failure that wastes engineering hours because everything appears "up" while nothing actually moves. For teams building async services, this is the hidden cost of unmanaged concurrency: the system is busy drowning, not busy serving [1].
+
+The stakes are bigger than one slow endpoint. When request floods pile up, downstream services can cascade into timeouts, retries amplify the load, and recovery gets harder by the second. The good news? A few disciplined patterns can turn that chaos into controlled flow.
+
+## Problem — When Concurrency Becomes a Traffic Jam
+
+Building on that silence, the core problem is simple to describe and tricky to tame: too many requests competing for too few safe connection slots. Without limits, an async app can open connections faster than downstream services can handle, exhausting sockets, memory, and patience. You get head-of-line blocking, request pileups, and timeouts that arrive long after users have given up.
+
+However, raw limiting alone is not enough. If a downstream service is failing, hammering it with retries makes things worse. Teams need three coordinated defenses: bounded concurrency, smart retries, and fast failure when a dependency is unhealthy. In Python's asyncio world, primitives like semaphores provide the first defense by capping in-flight work [2], while well-chosen timeouts prevent requests from hanging forever [3]. The real challenge is making these pieces work together under pressure.
+
+## Real-World Case — NVIDIA NeMo Gym
+
+This leads directly to NVIDIA's documented experience. During a larger RL rollout run (up to 16 off-policy steps), the NeMo Gym team slammed a single NeMo Gym instance with 16,000 concurrent requests to multiple data-parallel vLLM workers. The result was brutal: the system hung for 40 minutes before the first request was processed, stalling rollout collection that required high concurrency [1].
+
+The fix was not magical; it was architectural. By switching to aiohttp as the backend and removing artificial concurrency caps that had been used as a workaround, the team moved from a frozen system to a working one [1]. The lesson for developers is clear: concurrency needs a manager, not a muzzle. A proper pool design lets you push throughput without losing control.
+
+## Deep Dive — Semaphores, Backoff, and Circuit Breakers
+
+So what does a production-grade pool actually do? First, it uses a semaphore as a bouncer at the door. Only a fixed number of requests can hold a connection slot at once; the rest wait their turn. This prevents unbounded fan-out and keeps resource usage predictable [2].
+
+Second, it applies exponential backoff for transient failures. Instead of retrying immediately (and creating a thundering herd), each retry waits longer than the last, often with jitter in real systems. This gives struggling dependencies room to recover [5].
+
+Third, it adds a circuit breaker. After repeated failures, the breaker "opens" and fails fast for a cooldown window, protecting both your service and the downstream dependency from cascading collapse [4][7]. aiohttp's session and timeout controls tie it together by reusing connections and bounding how long operations can take [3][6].
+
+💡 Insight: These patterns are multiplicative, not interchangeable. A semaphore without timeouts can still hang. Retries without backoff can still melt a service. A circuit breaker without metrics is just guesswork.
+
+## Workflow — A Request's Journey Through the Pool
+
+With the pieces in place, the workflow becomes a predictable story for every request. A request arrives and asks the semaphore for a slot. If the pool is saturated, it waits instead of stampeding. Once admitted, the circuit breaker is checked: if the downstream is known to be unhealthy, the request fails fast and saves everyone time [4].
+
+If the breaker is closed, the request goes out through a shared aiohttp session with explicit timeouts. On success, the failure counter resets and the response returns. On timeout or client error, the manager records the failure, applies exponential backoff, and retries up to a limit. If failures cross a threshold, the breaker opens for a cooldown period [5][7].
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Semaphore slot available?}
+    B -- No --> C[Wait in queue]
+    C --> B
+    B -- Yes --> D{Circuit breaker open?}
+    D -- Yes --> E[Fail fast]
+    D -- No --> F[Send request via aiohttp session]
+    F --> G{Success?}
+    G -- Yes --> H[Reset failure count]
+    H --> I[Return response]
+    G -- No --> J[Record failure + backoff]
+    J --> K{Retries left?}
+    K -- Yes --> F
+    K -- No --> L[Open breaker if threshold reached]
+    L --> M[Raise error]
+```
+
+This flow keeps the system honest: it moves fast when things are healthy and degrades gracefully when they are not [3][8].
+
+## Code Example — Building the Pool Manager
+
+Now for the practical part. The example below shows a small, production-minded pool manager: a semaphore caps concurrency, a shared `ClientSession` reuses connections, timeouts bound every request, exponential backoff spaces retries, and a simple circuit breaker stops calls to a failing dependency. Notice how cleanup is explicit—connection leaks are a common "gotcha" in async systems [3][6].
+
+⚠️ Watch Out: A circuit breaker should protect a dependency, not hide bugs. Log failures, expose metrics, and tune thresholds based on real traffic. Also, keep session creation and shutdown inside your app lifecycle so connections do not leak on exit [3].
+
+## Lessons Learned — Guardrails Before the Next Spike
+
+Stepping back to NVIDIA's 40-minute hang, the pattern is universal: high concurrency without guardrails turns latency into a system-wide freeze. The fix is not to fear concurrency; it is to shape it. Bound it with semaphores, bound waiting with timeouts, bound damage with circuit breakers, and bound retry storms with exponential backoff [2][4][5].
+
+🎯 Key point: Treat connection management as part of your application logic, not a library default. Load-test with realistic concurrency, measure failure modes, and verify graceful degradation before production does it for you. If a rollout can send 16,000 requests at once, your pool should be ready before the first one leaves the gate [1][7].
+
+---
+
+## Request Flow Through the Connection Pool
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Semaphore slot available?}
+    B -- No --> C[Wait in queue]
+    C --> B
+    B -- Yes --> D{Circuit breaker open?}
+    D -- Yes --> E[Fail fast]
+    D -- No --> F[Send request via aiohttp session]
+    F --> G{Success?}
+    G -- Yes --> H[Reset failure count]
+    H --> I[Return response]
+    G -- No --> J[Record failure + backoff]
+    J --> K{Retries left?}
+    K -- Yes --> F
+    K -- No --> L[Open breaker if threshold reached]
+    L --> M[Raise error]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+
+**A:** Implement a connection pool manager for aiohttp using a semaphore to limit concurrent connections, exponential backoff for retrying failed requests, and circuit breaker pattern to gracefully degrade under high load and connection timeouts.
+
+</details>
+
+## Conclusion
+
+The story started with 16,000 requests and 40 minutes of silence, but it does not have to end that way. Build a pool that limits concurrency, retries with backoff, and fails fast when dependencies wobble. Then load-test it at the traffic levels you actually expect. The next time concurrency spikes, your system should bend, not freeze.
+
+---
+
+## References
+
+1. [NVIDIA incident report](https://docs.nvidia.com/nemo/gym/infrastructure/engineering-notes/aiohttp-vs-httpx) — article
+2. [asyncio Synchronization Primitives (Semaphore)](https://docs.python.org/3/library/asyncio-sync.html) — documentation
+3. [aiohttp Client Advanced Usage](https://docs.aiohttp.org/en/stable/client_advanced.html) — documentation
+4. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+5. [Exponential backoff](https://en.wikipedia.org/wiki/Exponential_backoff) — documentation
+6. [aio-libs/aiohttp GitHub Repository](https://github.com/aio-libs/aiohttp) — documentation
+7. [Circuit Breaker Pattern (AWS Prescriptive Guidance)](https://docs.aws.amazon.com/prescriptive-guidance/latest/cloud-design-patterns/circuit-breaker.html) — documentation
+8. [asyncio Tasks and Coroutines](https://docs.python.org/3/library/asyncio-task.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

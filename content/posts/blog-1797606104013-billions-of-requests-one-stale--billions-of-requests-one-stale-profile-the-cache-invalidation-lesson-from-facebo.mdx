@@ -1,0 +1,179 @@
+---
+id: blog-1797606104013-billions-of-requests-one-stale
+title: "Billions of Requests, One Stale Profile: The Cache Invalidation Lesson from Facebook"
+slug: billions-of-requests-one-stale-profile-the-cache-invalidation-lesson-from-facebo
+date: "2026-12-18"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Meta served billions of memcached requests, yet stale profiles lingered. Learn write-through caching, TTL safety nets, and Redis vs Memcached trade-offs."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Meta (Facebook) incident report
+    url: "https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala"
+    type: article
+  - title: Memcached — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Redis — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Redis GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Memcached GitHub repository
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: Netflix Hystrix GitHub repository
+    url: "https://github.com/Netflix/Hystrix"
+    type: documentation
+  - title: "RFC 7234: HTTP/1.1 Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc7234"
+    type: documentation
+  - title: "MDN Web Docs: HTTP caching"
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching"
+    type: documentation
+  - title: An Introduction to Redis — DigitalOcean
+    url: "https://www.digitalocean.com/community/tutorials/an-introduction-to-redis"
+    type: blog
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+A profile picture changes, the database accepts the write, and yet millions of people still see the old photo. At Meta (Facebook), that was not a hypothetical bug — it was a daily reality behind a memcached tier that absorbed billions of requests per second and held trillions of items [1]. As traffic spread across regions, keeping profile and social-graph caches fresh became a core reliability and latency challenge [1]. The fix was not a bigger cache; it was a smarter invalidation strategy that teams still borrow today.
+
+---
+
+> ### Real-World Case — Meta (Facebook)
+>
+> Facebook served user profile and social graph data from MySQL behind a massive memcached tier. As traffic grew across regions, keeping profile caches fresh after user updates became a core reliability and latency challenge.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How to invalidate and keep cached profile data consistent across thousands of cache servers and multiple regions without serving stale data or overwhelming databases during bursts. |
+> | **Solution** | They used a cache-aside pattern with delete-on-write invalidation (not in-place cache updates), lease tokens to prevent stale-set race conditions, and McSqueal/invalidation daemons that watched MySQL commits and propagated cache deletes across clusters and regions. |
+> | **Outcome** | The system scaled memcached to handle billions of requests per second and store trillions of items, supporting Facebook's largest read-heavy workloads with low latency. |
+> | **Lesson** | For profile caches, simple delete-on-update invalidation is robust at scale, but distributed consistency needs extra tooling; this highlights trade-offs where Memcached is fast/simple but requires custom invalidation plumbing, while Redis can simplify some patterns with built-in features like pub/sub and persistence. |
+
+---
+
+## Hook — The deploy looked fine. Then the old bio came back
+
+The deploy looked fine. Then the old bio came back. You push a profile update, the database acknowledges the write, and a cache somewhere keeps serving yesterday's data with the confidence of a system that has never been wrong. Sound familiar? 💡 Insight: stale cache data rarely announces itself with a 500 error; it shows up as a confused support ticket. The stakes are bigger than vanity: a stale avatar is embarrassing, but a stale social-graph edge can turn into a privacy problem. Many developers discover this only after a user asks why a blocked account still appears in their feed. So where exactly does the truth get lost?
+
+## Problem — When 'eventually' quietly becomes 'forever'
+
+Building on that mystery, the core problem is not storing profiles; it is agreeing on which copy is current. A profile service reads far more often than it writes, so a cache sits in front of the database to keep latency low. ⚠️ Watch Out: the moment a write happens, two sources of truth exist, and the cache does not know it lost the election. Teams typically reach for a TTL, and HTTP caching formalizes the same idea of freshness lifetimes [7][8].
+
+Here is what you need to know:
+
+- A TTL of 5-30 minutes bounds staleness, but it also guarantees a window where old data is legal.
+- Deleting the key after the database write helps, yet a concurrent read can repopulate stale data in the gap.
+- Deleting before the write is worse: a reader can cache the old value immediately after the delete.
+- Multiple application servers mean every node may hold a near-cache copy that a single Redis delete never touches.
+
+Sound familiar? The painful part is that each step looks correct in isolation. The failure lives in the ordering, which is exactly why Meta's scale turned this into an engineering discipline [1]. What happens when invalidation itself has to cross regions?
+
+## Real-World Case — Meta (Facebook) and the memcached wall
+
+This leads straight to the war story. Meta (Facebook) served user profile and social-graph data from MySQL behind a massive memcached tier, and as traffic grew across regions, freshness became a reliability and latency challenge [1]. The published account describes a system scaled to billions of requests per second and trillions of stored items while still delivering low latency for read-heavy workloads [1].
+
+Here is the plot twist: adding more memcached boxes did not fix stale reads, because distribution amplifies coordination problems rather than solving them. The team described an invalidation pipeline fed by MySQL binlogs, plus leases to dampen thundering herds when a hot key expired [1]. Cross-region traffic added another wrinkle, so remote markers prevented a lagging region from resurrecting old values [1]. Many developers think caching is a memory problem until they see it is a messaging problem. If a system that size had to engineer invalidation explicitly, what does that imply for a service with a fraction of the traffic?
+
+## Deep Dive — Write-through, TTLs, and the Redis versus Memcached fork
+
+However, knowing that coordination matters still leaves the implementation choice wide open. Write-through caching means the write path updates both the database and the cache, so a successful update is followed immediately by a fresh cached value. Cache-aside handles reads: on a miss, load from the database and populate the cache with a TTL [2]. 🔥 Hot Take: a cache without a TTL is not a cache, it is a second database with commitment issues. Redis and Memcached both do the job, but the trade-offs diverge sharply once invalidation has to fan out [3][9].
+
+| Option | Strength | Invalidation reality | When to use it |
+| --- | --- | --- | --- |
+| Redis [3][4] | Pub/sub, persistence, advanced data structures | Publish one event; subscribers drop stale keys | Complex patterns, durability, distributed teams |
+| Memcached [2][5] | Simpler architecture, lower memory overhead, fast pure caching | Manual delete on every node or client-side fan-out | Simple read-through caches, horizontal scaling |
+
+Specifically, Redis pub/sub lets one profile update notify every application node, but delivery is fire-and-forget, so a missed message means stale data until the TTL expires [4]. Memcached keeps the architecture lean and scales horizontally with less overhead, yet every invalidation must be coordinated by the caller [5]. Moreover, Redis persistence can shorten warm-up after a restart, while Memcached treats memory as disposable [3]. 🎯 Key Point: TTL is the seatbelt; pub/sub is the airbag. Neither replaces the other. Which one would you trust as the primary guarantee at 2am?
+
+## Workflow — From profile update to fresh read in six steps
+
+Building on that decision, the flow below turns the trade-offs into a repeatable path. The diagram labeled 'Cache Invalidation Flow' shows the same journey visually, from the write request to the monitoring signal.
+
+1. The API accepts the profile update and writes to the database first.
+2. After the commit succeeds, the service writes the new value to the cache with a 5-30 minute TTL — that is write-through.
+3. The service publishes an invalidation event carrying the user ID.
+4. Every subscriber deletes its stale near-cache entry for that key.
+5. Reads use cache-aside: a hit returns fresh data, a miss reloads from the database and refills the cache.
+6. Metrics track hit rate, p99 latency, and time-to-freshness so regressions surface early [8].
+
+⚠️ Watch Out: step 2 must follow the commit; reversing the order invites the classic stale repopulation bug. 🎯 Key Point: invalidation belongs in the write path, not in a nightly cleanup job. On a Memcached deployment, step 3 becomes a loop over nodes instead of a publish [5]. Would your current monitoring notice a slow drift in hit rate before users complain?
+
+## Code Example — A write-through profile cache that survives missed events
+
+This leads to code you can run locally. The Python example below uses Redis for the shared cache and pub/sub channel, with an in-process dictionary standing in for a near-cache. `get_profile` is the cache-aside read path, `update_profile` is the write-through path, and `invalidation_listener` removes stale local copies when another node announces an update.
+
+Notice that every `setex` call carries a TTL, so even a dropped message heals itself within fifteen minutes. The database object is intentionally opaque — swap in an ORM or repository layer. Swapping Redis for Memcached would drop the `publish` call and delete the key on each node instead [5]. What breaks first when a message is lost?
+
+## Lessons Learned — Battle scars worth remembering
+
+After walking from the stale bio to the pub/sub listener, a few rules stand out. 💡 Insight: Netflix's Hystrix grew out of cascading dependency failures, and the same isolation lesson applies here — a Redis hiccup should degrade reads, not collapse them [6].
+
+Battle scars, and how to avoid them:
+
+- Deleting before the database write: write first, then write-through, so readers cannot reinsert an old value.
+- Treating pub/sub as guaranteed: keep a 5-30 minute TTL as the final authority [4].
+- Forgetting near-caches: subscribe locally, because a fresh shared cache does not clean application memory.
+- Skipping metrics: chart hit rate, p99 latency, and invalidation lag; HTTP caching guidance makes freshness a first-class concept [7][8].
+- Assuming one node: distributed invalidation needs explicit fan-out, exactly as the Facebook tier demonstrated [1].
+
+🔥 Hot Take: if invalidation is an afterthought, the cache will eventually become the most authoritative wrong answer in the system. The transformation is simple: writes become a broadcast, TTLs become a guarantee, and monitoring becomes the early-warning system.
+
+---
+
+## Cache Invalidation Flow
+
+```mermaid
+flowchart LR
+    A["Profile update request"] --> B["API writes to MySQL"]
+    B --> C{"Commit succeeded?"}
+    C -- "No" --> D["Return error; cache untouched"]
+    C -- "Yes" --> E["Write-through: cache new profile with TTL"]
+    E --> F["Publish invalidation event"]
+    F --> G["Redis pub/sub fans out to nodes"]
+    F --> H["Memcached path: manual delete per node"]
+    G --> I["Delete stale near-cache entries"]
+    H --> I
+    I --> J["Next read: cache-aside returns fresh profile"]
+    J --> K["Monitor hit rate, p99 latency, staleness"]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+The story started with a stale bio surviving a successful write at Facebook-scale traffic. It ends with a practical answer: write to the database first, write the fresh value through to the cache, broadcast the invalidation, keep a 5-30 minute TTL as the backstop, and graph hit rate next to p99 latency. A cache is not a copy of your data; it is a promise with an expiration date. Tomorrow, add a TTL to every profile key and move invalidation into the write path — then share the one-line rule with your team: treat invalidation as part of the write, never as cleanup.
+
+---
+
+## References
+
+1. [Meta (Facebook) incident report](https://www.usenix.org/conference/nsdi13/technical-sessions/presentation/nishtala) — article
+2. [Memcached — Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+3. [Redis — Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+4. [Redis GitHub repository](https://github.com/redis/redis) — documentation
+5. [Memcached GitHub repository](https://github.com/memcached/memcached) — documentation
+6. [Netflix Hystrix GitHub repository](https://github.com/Netflix/Hystrix) — documentation
+7. [RFC 7234: HTTP/1.1 Caching](https://datatracker.ietf.org/doc/html/rfc7234) — documentation
+8. [MDN Web Docs: HTTP caching](https://developer.mozilla.org/en-US/docs/Web/HTTP/Caching) — documentation
+9. [An Introduction to Redis — DigitalOcean](https://www.digitalocean.com/community/tutorials/an-introduction-to-redis) — blog
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
