@@ -1,0 +1,227 @@
+---
+id: blog-1797688527147-the-10x-slowdown-that-analyze-
+title: "The 10x Slowdown That ANALYZE Fixed: Inside a Partitioned PostgreSQL Plan"
+slug: the-10x-slowdown-that-analyze-fixed-inside-a-partitioned-postgresql-plan
+date: "2026-12-19"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "A 100M-row partitioned PostgreSQL query still crawls? See how stale stats caused a 10x slowdown, what EXPLAIN reveals, and the fix that worked in production."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Hatchet incident report
+    url: "https://hatchet.run/blog/postgres-partitioning"
+    type: article
+  - title: PostgreSQL
+    url: "https://en.wikipedia.org/wiki/PostgreSQL"
+    type: documentation
+  - title: Database index
+    url: "https://en.wikipedia.org/wiki/Database_index"
+    type: documentation
+  - title: Query optimization
+    url: "https://en.wikipedia.org/wiki/Query_optimization"
+    type: documentation
+  - title: Partition (database)
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: Hatchet GitHub repository
+    url: "https://github.com/hatchet-dev/hatchet"
+    type: documentation
+  - title: PostgreSQL source repository
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Using Amazon RDS Performance Insights
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PerfInsights.html"
+    type: documentation
+  - title: How To Install PostgreSQL on Ubuntu 20.04 Quickstart
+    url: "https://www.digitalocean.com/community/tutorials/how-to-install-postgresql-on-ubuntu-20-04-quickstart"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+Picture a table holding 200 million rows that keeps growing by the hour. Hatchet, an open-source durable execution engine built on PostgreSQL, was ingesting hundreds of millions of tasks per day while its indexes bloated and near-continuous chunked deletes fought a losing battle against growth [1]. The team bet on daily range partitioning for v1_task and v1_task_event, expecting textbook pruning and slim indexes — then watched a 10x query slowdown light up CPU and active-session graphs. A single ANALYZE on the parent table made the storm vanish [1].
+
+---
+
+> ### Real-World Case — Hatchet
+>
+> Hatchet, an open-source durable execution engine built on PostgreSQL, was storing hundreds of millions of tasks per day; at ~200 million rows in a single table, indexes bloated and near-continuous chunked deletes couldn't keep up with growth. They rolled their own daily range partitioning for v1_task and v1_task_event (14 days x 1 million rows each in their repro), expecting the usual pruning and index wins.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Days after rollout, queries joining the partitioned tables on their compound primary keys became up to 10x slower (a few milliseconds to over 20 ms), driving database-load spikes from ~30 to 300+ active sessions. Forcing planner-time partition pruning did not help, and the problem only appeared with multiple days of real partitions and large batched JOINs, so load tests had missed it. |
+> | **Solution** | An EXPLAIN ANALYZE of the batched JOIN showed the nested-loop row estimate was off by a factor of 6,100,000x. After consulting PostgreSQL expert Laurenz Albe, they discovered that autovacuum analyzes child partitions but never the partitioned parent table, leaving the planner with stale hierarchy-wide statistics; they added a manual, periodic ANALYZE of the parent tables (AnalyzeTaskTables). |
+> | **Outcome** | Running ANALYZE on the parent immediately fixed the plans: the 10x query slowdown and CPU/active-session spikes disappeared, and a PR resolved all rollout issues. The switch to daily partitions also eliminated the 24/7 delete churn by allowing DETACH PARTITION CONCURRENTLY plus DROP TABLE for retention. |
+> | **Lesson** | When a date-partitioned table is slow, read the EXPLAIN plan beyond pruning: compare estimated vs. actual rows at each node. Partition pruning and perfect indexes cannot save you if parent-table statistics are stale, because autovacuum never analyzes partitioned parents — you must schedule ANALYZE on the parent yourself. |
+
+---
+
+## Hook — The deploy looked fine. Then the graphs went vertical.
+
+The deploy looked fine. Daily partitions were in place, the reproduction held 14 days times 1 million rows per day, and every checklist box said "partitioned by date" [1]. Then queries ran ten times slower, CPU pegged, and active sessions stacked up like traffic at a tunnel mouth.
+
+Sound familiar? Many developers discover that partitioning is a storage decision first and a speed decision second. The planner still has to know which child tables hold the rows, and stale statistics can make it guess badly [2].
+
+🔥 Hot Take: A partition is not an index, and an index is not a plan. Handing PostgreSQL a pile of date-based tables with outdated statistics is like giving a GPS an old map — the car still runs, it just takes the scenic route.
+
+The scary part is that the fix was almost embarrassingly small. So what exactly went wrong between partition creation and the slowdown?
+
+## Problem — 100 million rows, one very confident planner
+
+At 100 million rows, the question stops being "can PostgreSQL scan this?" and becomes "how much data does the planner touch before it admits defeat?" Partitioning splits a monster table into date-based children, but a filter on event_date only helps when the planner can prove which children to skip — that is partition pruning [5].
+
+Here is what you need to know:
+
+- Pruning is planner work, not magic. If statistics are stale, estimates drift and the plan can scan children holding zero matching rows.
+- Indexes inherit the parent problem. An index on event_date alone does little when the real filter also includes status = 'completed'.
+- Deletes are a hidden tax. Near-continuous chunked deletes create bloat, vacuum pressure, and index churn — the exact treadmill Hatchet was trying to escape [1].
+- Retention should be a metadata operation, not a nightly marathon of DELETE statements.
+
+Teams have all been there: staring at a slow query at 2am, adding another index out of sheer optimism, and watching the graph barely move. The real failure mode is often upstream — the planner never got accurate information about the data it was asked to query.
+
+If that sounds like your last incident review, the next section is where the story gets uncomfortable: the biggest win came from a two-word command nobody expected to matter.
+
+## Real-World Case — Hatchet
+
+Hatchet's engineering write-up documents the incident plainly: at roughly 200 million rows in a single v1_task table, indexes had swollen and deletes ran almost continuously just to keep table size stable [1]. The open-source project's source sits in public view on GitHub [6], and the team chose daily range partitioning for both v1_task and v1_task_event. Their reproduction used 14 daily partitions of about 1 million rows each — modest by production standards, yet enough to expose the flaw.
+
+The surprise was not a missing index. After rollout, queries ran about 10 times slower and CPU plus active sessions spiked. Running ANALYZE on the parent table immediately corrected the plans, and a follow-up pull request cleared the remaining rollout issues [1].
+
+But wait, it gets better. Daily partitions also killed the delete treadmill: retention became DETACH PARTITION CONCURRENTLY followed by DROP TABLE, replacing 24/7 delete churn with a fast metadata operation [1].
+
+Why did a supposedly automatic planner need a manual nudge, and what does that reveal about every partitioned table you own?
+
+## Deep Dive — Reading the plan like a detective
+
+Building on the Hatchet discovery, the real skill is reading an EXPLAIN plan as a narrative rather than a wall of text. EXPLAIN (ANALYZE, BUFFERS) reports estimated versus actual rows, per-node timing, and buffer hits and reads, which is why it is the standard starting point for diagnosis [4].
+
+Start with the Append node. Under a healthy pruned plan, only the relevant date children appear; if dozens of partitions show up for a single-day filter, pruning failed. Runtime pruning can also remove partitions during execution, so compare the plan text with actual loops and rows [5].
+
+Next, inspect access methods. An Index Scan with a small "rows removed by filter" count means the index matches the predicate. A Seq Scan over a child, or thousands of rows discarded after the lookup, points to a missing or poorly ordered composite index [3].
+
+⚠️ Watch Out: Column order matters. (event_date, status) serves a date range plus a status filter; (status, event_date) can force a scan of every matching status across all dates. Test the ordering against real data instead of trusting intuition.
+
+Then look for the quiet budget eaters: "Sort Method: external merge Disk" and hash batches spilling to disk mean work is leaving memory. PostgreSQL's optimizer weighs these costs, but the weights are only as good as the statistics feeding them [4].
+
+💡 Insight: Physical correlation is the plot twist most teams miss. If rows for a given date are scattered across the heap, even a perfect index triggers random heap fetches. CLUSTER can co-locate rows, but it needs a maintenance window; BRIN indexes suit naturally append-only date data [7].
+
+| Option | Best for | Real tradeoff |
+|---|---|---|
+| Single index on (date) | Rough date-only filters | Leaves secondary filters to be checked row by row |
+| Composite (date, status) | Date range plus equality filter | More write overhead and larger index size |
+| CLUSTER on the composite index | Read-heavy, stable data | Rewrites the table; blocks writes without planning |
+| BRIN on event_date | Append-only, physically ordered data | Coarse granularity; weaker for selective lookups |
+
+So when would each one actually earn its keep? Use composites for repeated multi-column filters, BRIN for huge append-only event streams, and clustering only when read latency justifies an offline window.
+
+Operational visibility matters too. Tracking CPU and active sessions alongside plan changes helps confirm that a plan fix is real rather than a lucky benchmark [8]. The next section turns this analysis into a repeatable sequence.
+
+## Workflow — Six steps from symptom to verified fix
+
+This leads to a repeatable triage path. The Mermaid diagram below, labeled Query Plan Triage Flow, maps the same decision sequence a senior engineer follows when a date-range query misbehaves; keep it next to your incident template. It branches in this order: freshness first, pruning second, access method third, spill behavior fourth.
+
+1. Capture the plan with EXPLAIN (ANALYZE, BUFFERS) on a replica, using the exact production predicate.
+2. Run ANALYZE on the parent and confirm child statistics; this is the step that rescued Hatchet [1].
+3. Verify that only expected date partitions appear under Append.
+4. Check index usage, "rows removed by filter", and buffer counts.
+5. Inspect sorts and hash aggregates for disk spills, then adjust work_mem or the query shape.
+6. Re-run the identical plan and compare before committing any schema change.
+
+🎯 Key Point: Change one thing at a time. Adding an index and raising work_mem in the same deploy makes it impossible to know which fix worked — a lesson that matters when the graph is still bleeding.
+
+For teams running managed PostgreSQL, defaults and setup are documented in the quickstart guide [9], but plan analysis still belongs in your own runbook. The code in the next section turns these six steps into commands you can paste into a terminal.
+
+## Code Example — From baseline plan to safe retention
+
+Here is the production-shaped version of that workflow, written as a bash script that calls psql. The full runnable version sits in the codeExample field below; this walkthrough explains why each line exists.
+
+- set -euo pipefail stops on the first failed command, which matters when CREATE INDEX CONCURRENTLY fails quietly in a weaker shell.
+- DB_URL comes from the environment, so no credential lands in a runbook or shell history.
+- The first EXPLAIN (ANALYZE, BUFFERS) executes the query and reports real timing and block counts — the baseline.
+- ANALYZE events; refreshes parent-level statistics, the exact fix from the Hatchet report [1].
+- The pg_stat_user_tables query confirms child partitions have statistics before another plan is trusted.
+- CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_events_date_status builds (event_date, status) without blocking writes [3].
+- The second EXPLAIN compares buffer hits, row estimates, and removed rows against that baseline.
+- DETACH PARTITION CONCURRENTLY plus DROP TABLE handles retention without the delete churn [1].
+
+Pro tip: run the first and last EXPLAIN with identical literals on the same hardware. Comparing a cold cache against a warm one is how developers talk themselves into imaginary wins.
+
+## Lessons Learned — What to change tomorrow
+
+The journey started with a 200-million-row table and ended with a two-word command, so the lesson is not about buying bigger hardware.
+
+- Statistics are part of the schema. Treat ANALYZE as a rollout step after partitioning, bulk loads, and retention changes [1].
+- Pruning is a claim to verify. If the Append node lists partitions that cannot contain the date, the plan is misleading you.
+- Composite indexes should mirror the WHERE clause. A date-only index leaves the second filter to be evaluated row by row [3].
+- Deletes are a design smell at scale. Range partitions turn retention into DETACH plus DROP [5].
+- Watch the whole system. Latency, CPU, and active sessions move together; a real plan fix should calm all three [8].
+
+Battle scars, and how to avoid them:
+
+- Mistake: partitioning before measuring the actual filter pattern. Fix: log predicates for two weeks first.
+- Mistake: trusting EXPLAIN without ANALYZE. Fix: always use (ANALYZE, BUFFERS) on a replica.
+- Mistake: clustering a live table without a maintenance window. Fix: schedule it, or prefer BRIN for append-only streams [7].
+- Mistake: adding indexes until the planner gives up. Fix: inspect correlation and statistics first.
+
+Use this triage when the filter includes the partition key plus a secondary column. Skip it when the query aggregates the entire table — there is nothing to prune, and the honest answer is a different data model.
+
+🔥 Hot Take: If a 100M-row partitioned table is slow, the most expensive thing in the room is usually the assumption that the planner knows your data.
+
+---
+
+## Query Plan Triage Flow
+
+```mermaid
+flowchart TD
+  A[Slow date range query on 100M rows] --> B{Parent stats fresh}
+  B -- No --> C[Run ANALYZE on parent]
+  B -- Yes --> D{Planner pruned partitions}
+  D -- No --> E[Check sargable date predicate]
+  D -- Yes --> F{Index scan or seq scan}
+  F -- Seq scan --> G[Build composite date and status index]
+  F -- Index scan --> H{Sort spilling to disk}
+  H -- Yes --> I[Raise work_mem or reshape query]
+  H -- No --> J[Check correlation and clustering]
+  C --> K[Re-run EXPLAIN ANALYZE BUFFERS]
+  E --> K
+  G --> K
+  I --> K
+  J --> K
+  K --> L[Compare buffer hits and rows removed by filter]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+Hatchet's 10x slowdown did not come from a bad index or a bad partition key. It came from a planner working with stale information, and ANALYZE on the parent fixed it [1]. Tomorrow, add one line to your partitioning runbook: after creating or loading partitions, refresh statistics and re-run the exact EXPLAIN (ANALYZE, BUFFERS) captured before the change. Partitioning organizes data; ANALYZE tells the planner where it lives. Share that sentence with your team, and the next time a date-range query crawls, the plan gets inspected before the index hammer comes out.
+
+---
+
+## References
+
+1. [Hatchet incident report](https://hatchet.run/blog/postgres-partitioning) — article
+2. [PostgreSQL](https://en.wikipedia.org/wiki/PostgreSQL) — documentation
+3. [Database index](https://en.wikipedia.org/wiki/Database_index) — documentation
+4. [Query optimization](https://en.wikipedia.org/wiki/Query_optimization) — documentation
+5. [Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+6. [Hatchet GitHub repository](https://github.com/hatchet-dev/hatchet) — documentation
+7. [PostgreSQL source repository](https://github.com/postgres/postgres) — documentation
+8. [Using Amazon RDS Performance Insights](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PerfInsights.html) — documentation
+9. [How To Install PostgreSQL on Ubuntu 20.04 Quickstart](https://www.digitalocean.com/community/tutorials/how-to-install-postgresql-on-ubuntu-20-04-quickstart) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
