@@ -1,0 +1,157 @@
+---
+id: blog-1797775794998-when-partitioning-isn-t-enough
+title: "When Partitioning Isn't Enough: A Detective's Guide to Slow PostgreSQL Queries"
+slug: when-partitioning-isn-t-enough-a-detective-s-guide-to-slow-postgresql-queries
+date: "2026-12-20"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL partitioned queries with EXPLAIN, fix partition pruning, add composite indexes, and cut latency like CoinGecko."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: CoinGecko incident report
+    url: "https://dev.to/coingecko/scaling-postgresql-performance-with-table-partitioning-136o"
+    type: article
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Multicolumn Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes-multicolumn.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: "Wikipedia: Query plan"
+    url: "https://en.wikipedia.org/wiki/Query_plan"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+When CoinGecko's hourly crypto-price table on PostgreSQL RDS swelled past 1 TB after eight years, a "simple" date-range query started taking more than 30 seconds on average [1]. Price endpoints queued up, Apdex dipped, and daily IOPS alerts kept firing even after the team provisioned 24K IOPS—putting SLO and SLA commitments on the line [1]. If you've ever watched a partitioned table behave like an unpartitioned monolith, you know the sinking feeling. The path from 4.13s p99 latency to 578ms wasn't wizardry; it was a methodical read of the query plan and a few targeted fixes [1][2].
+
+---
+
+> ### Real-World Case — CoinGecko
+>
+> CoinGecko's hourly crypto-price table on PostgreSQL RDS grew beyond 1TB after eight years, and queries against it averaged over 30 seconds. Price endpoints queued requests, Apdex dropped, and daily IOPS alerts persisted even after provisioning 24K IOPS, putting SLO/SLA commitments at risk.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Speed up date-range queries on a gigantic table without piling on indexes, since the filters hit dynamic JSONB currency keys and a new index would only help one application. They also needed to migrate 1.2TB with no downtime. |
+> | **Solution** | Query patterns showed nearly all reads specify a timestamp range of at most four months, so they range-partitioned by month on a new table, copied data via a foreign-data wrapper from a prewarmed second host, dual-wrote through triggers, and cut over with a table rename. After cutover they inspected the slow plans: one query had no lower date bound and scanned every partition; another scanned empty future partitions. They fixed the queries and removed the premature partitions. |
+> | **Outcome** | p99 latency fell from 4.13s to 578ms (86% reduction), IOPS dropped 20% immediately, replica lag disappeared, and dry runs showed 6-8x faster queries; prewarming the partitioned table took 3 hours versus 10 hours for the original. |
+> | **Lesson** | Partition pruning only works if queries constrain the partition key with both bounds and you don't pre-create empty future partitions; the same open-ended query that was fine on one table scans everything once partitioned, so verify pruning in EXPLAIN. |
+
+---
+
+## Hook — The 3 a.m. Query That Wouldn't Get Fast
+
+Picture a dashboard that should load yesterday's crypto prices in a blink. Instead, the spinner keeps spinning, the queue keeps growing, and every retry makes the database sweat harder. Sound familiar? Partitioning by date feels like the obvious safety net for a 100-million-row events table, so when a date-filtered query is still slow, it feels like a betrayal. The stakes are real: slow reads cascade into timeouts, unhappy users, and burned IOPS budgets [1]. The twist is reassuring, though—PostgreSQL usually tells you exactly what's wrong, if you know where to look in the execution plan [2].
+
+## Problem — Why a Partitioned Date Query Still Crawls
+
+Partitioning promises that the database will skip irrelevant data, but that promise only holds when the planner can prove partitions are safe to ignore [3][7]. A date filter alone doesn't guarantee speed. The query might still scan every partition because pruning didn't kick in, the predicate doesn't match the partition key, or planning constraints prevent exclusion. Even when pruning works, the remaining partition can be huge: a sequential scan over millions of rows, an expensive sort, or a hash aggregate can dominate runtime [2][8]. Add a second filter like `status = 'completed'` without a supporting index, and PostgreSQL may read far more data than it returns. The core challenge is not "add more hardware"—it's finding where time and I/O are actually being spent.
+
+## Real-World Case — CoinGecko's 1 TB Price Table
+
+CoinGecko hit this wall head-on. After eight years, its hourly crypto-price table on PostgreSQL RDS grew beyond 1 TB, and queries against it averaged over 30 seconds [1]. The symptoms were painfully concrete: price endpoints queued requests, Apdex dropped, and daily IOPS alerts persisted even after provisioning 24K IOPS, putting SLO/SLA commitments at risk [1]. By applying table partitioning and tuning data access patterns, the team cut p99 latency from 4.13s to 578ms (an 86% reduction), dropped IOPS by 20% immediately, and eliminated replica lag [1]. Dry runs showed 6-8x faster queries, and prewarming the partitioned table took 3 hours versus 10 hours for the original [1]. The lesson: scale pain is often a query-plan problem wearing an infrastructure costume.
+
+## Deep Dive — Reading the Plan Like a Performance Detective
+
+The first stop is `EXPLAIN (ANALYZE, BUFFERS)`, which shows what PostgreSQL planned, what it actually did, and how much I/O it touched [2]. Start with partition pruning: the plan should show only the partitions matching the date range. If you see many partitions or an `Append` over all of them, pruning isn't working as expected [3]. Next, check scan strategy. A `Seq Scan` on a large partition with a selective filter is a red flag; an `Index Scan` or `Bitmap Index Scan` often means the planner can narrow the work [2][4]. Then hunt for expensive nodes: `Sort`, `HashAggregate`, and large `Rows Removed by Filter` counts reveal hidden costs [8]. For a query filtering on date and status, a composite index on `(event_date, status)` can let PostgreSQL jump to relevant rows instead of reading and filtering millions [4][6]. Finally, consider clustering by that index to improve physical correlation for range reads, while remembering it locks and rewrites the table—so it must be planned carefully [5].
+
+## Workflow — From Slow Query to Measured Fix
+
+A reliable workflow keeps you from guessing. Step 1: reproduce the slow query with `EXPLAIN (ANALYZE, BUFFERS)` and capture the baseline [2]. Step 2: confirm partition pruning by checking which partitions appear in the plan; if pruning fails, verify the partition key, constraints, and that the WHERE clause uses compatible date predicates [3]. Step 3: inspect node costs and row estimates. Big gaps between estimated and actual rows hint at stale stats or tricky predicates. Step 4: look for sequential scans and heavy sorts; if the filter is selective, design a composite index that matches the query pattern [4][6]. Step 5: create the index concurrently to avoid blocking writes, then re-run EXPLAIN to confirm the planner uses it [6]. Step 6: evaluate clustering or partition-key alignment for long-term range-scan locality [5]. The Mermaid diagram below maps this decision path so you can follow it under pressure.
+
+```mermaid
+flowchart TD
+    A[Query with date range + status filter] --> B{Partition pruning active?}
+    B -- No --> C[Append scans many partitions]
+    C --> K[Fix partition key/constraints/predicate]
+    K --> B
+    B -- Yes --> D[Scan only matching partitions]
+    D --> E{Index used?}
+    E -- No --> F[Seq Scan + high I/O]
+    F --> L[Create composite index CONCURRENTLY]
+    L --> E
+    E -- Yes --> G[Index/Bitmap scan on event_date,status]
+    G --> H{Expensive sort or hash?}
+    H -- Yes --> I[Tune index order/work_mem/stats]
+    I --> J[Re-run EXPLAIN ANALYZE]
+    H -- No --> J[Verify latency and buffers dropped]
+```
+
+## Code Example — Diagnose, Index, and Verify
+
+The commands below mirror a real production investigation: measure first, change one thing, then measure again. Notice the date predicate uses a half-open range, which plays nicely with partition boundaries and range scans [3]. The composite index targets the exact filter pattern (`event_date`, then `status`) so PostgreSQL can avoid scanning irrelevant rows [4][6]. `CREATE INDEX CONCURRENTLY` protects live traffic, and clustering is treated as an optional follow-up for physical locality [5][6].
+
+## Lessons Learned — What to Do Tomorrow Morning
+
+A partitioned table is not a performance guarantee; it's a tool that only pays off when the planner can prune and the access path matches the query [3][7]. Make `EXPLAIN (ANALYZE, BUFFERS)` your default reflex before throwing hardware at the problem [2]. Verify pruning, confirm index usage, and treat sorts/hashes as clues, not mysteries [8]. When the pattern is clear, a composite index aligned to the WHERE clause can deliver outsized wins, as CoinGecko's 86% p99 drop shows [1][4]. The next time a "fast" date-range query drags, don't guess—ask the plan, fix the path, and let the numbers prove it.
+
+---
+
+## Query Diagnosis and Optimization Flow
+
+```mermaid
+flowchart TD
+    A[Query with date range + status filter] --> B{Partition pruning active?}
+    B -- No --> C[Append scans many partitions]
+    C --> K[Fix partition key/constraints/predicate]
+    K --> B
+    B -- Yes --> D[Scan only matching partitions]
+    D --> E{Index used?}
+    E -- No --> F[Seq Scan + high I/O]
+    F --> L[Create composite index CONCURRENTLY]
+    L --> E
+    E -- Yes --> G[Index/Bitmap scan on event_date,status]
+    G --> H{Expensive sort or hash?}
+    H -- Yes --> I[Tune index order/work_mem/stats]
+    I --> J[Re-run EXPLAIN ANALYZE]
+    H -- No --> J[Verify latency and buffers dropped]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The next time a partitioned PostgreSQL query crawls, resist the urge to scale first and debug second. Open the plan, confirm pruning, check the scan and sort nodes, and align indexes to the real filter pattern. One careful EXPLAIN session can save hours of firefighting—and maybe your IOPS budget too.
+
+---
+
+## References
+
+1. [CoinGecko incident report](https://dev.to/coingecko/scaling-postgresql-performance-with-table-partitioning-136o) — article
+2. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+3. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+4. [PostgreSQL Documentation: Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+7. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+8. [Wikipedia: Query plan](https://en.wikipedia.org/wiki/Query_plan) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

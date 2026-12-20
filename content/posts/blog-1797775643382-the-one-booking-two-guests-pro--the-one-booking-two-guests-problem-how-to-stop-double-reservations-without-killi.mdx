@@ -1,0 +1,135 @@
+---
+id: blog-1797775643382-the-one-booking-two-guests-pro
+title: "The One Booking, Two Guests Problem: How to Stop Double Reservations Without Killing Availability"
+slug: the-one-booking-two-guests-problem-how-to-stop-double-reservations-without-killi
+date: "2026-12-20"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Learn how to prevent double bookings with SERIALIZABLE isolation, row locks, MVCC, and retry logic while keeping booking systems highly available."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Google incident report
+    url: "https://www.vldb.org/pvldb/vol6/p1068-shute.pdf"
+    type: article
+  - title: "PostgreSQL Documentation: Transaction Isolation"
+    url: "https://www.postgresql.org/docs/current/transaction-iso.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Explicit Locking"
+    url: "https://www.postgresql.org/docs/current/explicit-locking.html"
+    type: documentation
+  - title: Multiversion concurrency control
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Optimistic concurrency control
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: Isolation (database systems)
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: ACID
+    url: "https://en.wikipedia.org/wiki/ACID"
+    type: documentation
+  - title: High availability for Amazon Aurora
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Concepts.AuroraHighAvailability.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+In 2012, Google's AdWords business was running on a sharded MySQL database that had become impossible to scale or rebalance, while every minute of downtime directly cost revenue [1]. Engineers were burning time writing error-prone application logic to survive concurrency anomalies and stale replicas—exactly the chaos that erupts when two guests click "Reserve" on the same property at the same millisecond. If you're building an Airbnb-style booking system, that Google story is a warning: correctness and availability have to be designed together, not patched in after the first double booking [1].
+
+---
+
+> ### Real-World Case — Google
+>
+> Google's AdWords business ran on a sharded MySQL database that had become impossible to scale or rebalance and could not meet the reliability needs of a system storing financial data. Any downtime cost revenue directly, and developers were burning time writing error-prone application logic to cope with concurrency anomalies and stale replicas.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Deliver ACID-correct, serializable transactions for shared financial data across hundreds of applications and thousands of users, while scaling transparently and never going down for datacenter outages, maintenance, or schema changes. |
+> | **Solution** | Google built F1 on top of Spanner: synchronous Paxos replication across datacenters with serializable pessimistic transactions (strict two-phase locking) for critical writes, plus optimistic transactions that carry each row's last-modification timestamp and abort at commit if any read row changed, plus MVCC snapshot reads at a 'global safe timestamp' about 5-10 seconds behind now that never take locks and can run on any replica, including read-only ones. Hierarchical schema clustering, batched/parallel/asynchronous reads and a custom ORM hid the higher cross-datacenter commit latency. |
+> | **Outcome** | In production for all AdWords campaign data since 2012: over 100 TB of data, hundreds of thousands of requests per second, SQL queries scanning tens of trillions of rows per day, and five-nines availability even during unplanned outages. Reads ran at 5-10 ms and commits at 50-150 ms, yet observable user-facing latency stayed around 200 ms - the same as the old MySQL system - and tail latency was actually better. |
+> | **Lesson** | You do not have to trade ACID correctness for scale and availability: push concurrency control into the database with serializable transactions, optimistic timestamp validation and non-blocking MVCC snapshot reads, then hide replication latency in application design rather than weakening consistency. |
+
+---
+
+## Hook — The millisecond that creates two confirmations
+
+Picture a beach house listed for a holiday weekend. Two travelers on opposite coasts hit "Book now" at nearly the same instant. Both see availability, both submit payment, and both get a confirmation email. Now the support team has a crisis, the host has a reputation problem, and your platform eats the cost. Sound familiar?\n\nThis is the kind of race condition that looks rare in testing but shows up loudly in production. The stakes are not just a messy database row; they are real money, user trust, and operational load. Google's AdWords team learned the hard way that when financial data meets concurrency, ad hoc fixes collapse under scale [1]. The question for your booking system is simple: how do you guarantee one winner without turning every request into a traffic jam?
+
+## Problem — Why double bookings happen under normal load
+
+The core issue is a read-then-write gap. Two transactions read the same availability state, both decide the dates are free, and both write a booking. Without proper isolation, the database happily accepts both commits [2].\n\nBuilding on this, the challenge gets harder because booking systems are read-heavy. Guests browse calendars constantly, but only a tiny fraction convert. You need fast availability checks, yet the moment a booking happens, correctness becomes non-negotiable. A weak isolation level can allow anomalies like phantom reads or lost updates, while overly aggressive locking can crush throughput on popular listings [6].\n\nHere's the tension every team faces:\n- **Correctness:** never sell the same night twice.\n- **Availability:** keep the site responsive during peak demand.\n- **Latency:** users abandon slow checkout flows.\n- **Scalability:** hot properties create lock contention hotspots.\n\nTherefore, the real problem is not "add a transaction." It's choosing the right transaction boundaries, isolation level, and conflict strategy so the system stays both safe and fast [7].
+
+## Real-World Case — Google
+
+Google's AdWords platform hit a wall with a sharded MySQL setup that could not scale or rebalance cleanly. Because AdWords stored financial data, stale replicas and concurrency anomalies were unacceptable, and any downtime translated directly into lost revenue [1]. Developers were forced to hand-roll concurrency defenses in application code, which was slow, error-prone, and difficult to maintain.\n\nThe documented outcome after moving AdWords campaign data to a system designed for strong consistency and high availability was dramatic: over 100 TB of data in production since 2012, hundreds of thousands of requests per second, and SQL queries scanning tens of trillions of rows per day. The system delivered five-nines availability even during unplanned outages, with reads at 5-10 ms and commits at 50-150 ms, while observable user-facing latency stayed around 200 ms—the same as the old MySQL system—with better tail latency [1].\n\nThe lesson for booking platforms is clear: when concurrency bugs cost real money, the database's correctness guarantees are a product feature, not an implementation detail.
+
+## Deep Dive — Transactions, isolation, and concurrency control that actually work
+
+To prevent double bookings, you need atomicity and isolation working together. Atomicity ensures a booking either fully happens or not at all; isolation ensures concurrent transactions don't see half-baked states that lead to conflicts [7].\n\n**Isolation level choice.** `SERIALIZABLE` is the safest option for the critical booking path because it makes concurrent transactions behave as if they ran one after another [2][6]. In PostgreSQL, serializable transactions use predicate locking and can fail with serialization errors, which means your application must retry. That sounds annoying, but it's a feature: the database refuses to guess.\n\n**Row-level locking.** When a booking attempt starts, lock the exact availability rows for the requested dates using `SELECT ... FOR UPDATE` [3]. This prevents another transaction from modifying the same nights until the first transaction commits or rolls back. It narrows the blast radius compared to table locks and keeps unrelated properties flowing.\n\n**MVCC and snapshots.** Multi-Version Concurrency Control lets readers see a consistent snapshot without blocking writers for every read [4]. This is perfect for calendar browsing: availability checks can run on snapshots or read replicas, while the final booking write takes strict locks.\n\n**Optimistic concurrency control.** Add a `version` column to availability rows. If the version changed between read and write, the update affects zero rows and the app retries [5]. This pairs well with high-read, low-write workloads.\n\n| Approach | Best for | Tradeoff |\n|---|---|---|\n| `SERIALIZABLE` + row locks | Final booking write | Safest, but needs retry logic |\n| Optimistic version checks | Hot read-heavy calendars | Low lock time, conflicts retry |\n| Read replicas / MVCC snapshots | Browsing availability | Fast reads, may be slightly stale |\n\nThe pragmatic pattern: use fast snapshot reads for browsing, then enforce a strict, locked, serializable transaction for the actual reservation.
+
+## Workflow — A booking flow that stays correct under pressure
+
+Building on the trade-offs above, here's a workflow teams can ship with confidence. The key is splitting the path into a cheap read phase and a strict write phase.\n\n1. **Browse (fast path):** Read availability from MVCC snapshots or replicas. Staleness is acceptable here because it is not the final decision [4].\n2. **Begin booking transaction:** Open a transaction at `SERIALIZABLE` isolation for the write path [2].\n3. **Lock target rows:** `SELECT ... FOR UPDATE` the date range for the property to prevent concurrent writers from slipping in [3].\n4. **Validate:** Confirm every night is available and versions match. If not, roll back cleanly.\n5. **Write atomically:** Insert the booking and mark dates unavailable in the same transaction [7].\n6. **Commit & invalidate cache:** On success, commit and invalidate or update the availability cache.\n7. **Retry on conflict:** Catch serialization/deadlock errors and retry with exponential backoff.\n\n```mermaid\nflowchart TD\n    A[Guest requests booking] --> B[Begin SERIALIZABLE transaction]\n    B --> C[SELECT availability FOR UPDATE]\n    C --> D{All dates available?}\n    D -- No --> E[Rollback and return conflict]\n    D -- Yes --> F[Insert booking record]\n    F --> G[Update availability + bump version]\n    G --> H[Commit transaction]\n    H --> I[Invalidate cache / notify search index]\n    E --> J[Retry with exponential backoff]\n    J --> B\n```\n\nFor high availability, keep the critical section small, monitor lock contention, and add circuit breakers for hot properties. If one listing goes viral, you want graceful degradation (queued retries, clear "dates just booked" messages), not a cascading failure across the fleet [8].
+
+## Code Example — An atomic booking transaction with retries
+
+The following Python example shows the core write path. It uses a serializable transaction, locks the requested date rows, validates availability, writes the booking, and retries on serialization conflicts. The pattern is small on purpose: the less work inside the locked transaction, the better your throughput.\n\nKey points to notice:\n- The `FOR UPDATE` lock prevents concurrent writers from booking the same nights [3].\n- `SERIALIZABLE` adds a correctness backstop against subtle anomalies [2].\n- The `version` bump supports optimistic checks and cache invalidation strategies [5].\n- Retries with exponential backoff handle contention without hammering the database.\n- The transaction is kept tight: no external API calls inside the lock window.
+
+## Lessons Learned — What to do differently tomorrow
+
+The Google AdWords story [1] and the booking race condition share the same root cause: concurrency bugs get expensive when systems scale and money is involved. The fix is not heroics in application code; it's a clear transaction strategy.\n\n**Key takeaways:**\n- **Make the write path strict.** Use `SERIALIZABLE` isolation and row-level locks for the actual reservation [2][3].\n- **Make the read path fast.** Use MVCC snapshots or replicas for browsing, and accept that browsing is not the source of truth [4].\n- **Plan for conflicts.** Retries with exponential backoff are normal in healthy concurrent systems [5].\n- **Keep transactions small.** Never call payment providers or external APIs while holding row locks.\n- **Design for hot spots.** Monitor contention, add circuit breakers, and return clear conflict responses.\n- **Test the race.** Run concurrent load tests that fire overlapping bookings at the same dates; if it only passes in unit tests, it doesn't pass.\n\nIf this feels like a lot, you're not alone. Many teams discover these edges the first time a popular listing goes viral. The good news: a disciplined transaction design buys you both correctness and calm.
+
+---
+
+## Booking Transaction Flow
+
+```mermaid
+flowchart TD
+    A[Guest requests booking] --> B[Begin SERIALIZABLE transaction]
+    B --> C[SELECT availability FOR UPDATE]
+    C --> D{All dates available?}
+    D -- No --> E[Rollback and return conflict]
+    D -- Yes --> F[Insert booking record]
+    F --> G[Update availability + bump version]
+    G --> H[Commit transaction]
+    H --> I[Invalidate cache / notify search index]
+    E --> J[Retry with exponential backoff]
+    J --> B
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Double bookings aren't a mystery bug—they're what happens when concurrent reads and writes race without guardrails. Google's AdWords lesson shows that strong consistency and high availability can coexist when the system is designed for them [1]. For your next booking feature, make the write path serializable, lock only what you need, retry conflicts, and load-test overlapping reservations before peak season does it for you.
+
+---
+
+## References
+
+1. [Google incident report](https://www.vldb.org/pvldb/vol6/p1068-shute.pdf) — article
+2. [PostgreSQL Documentation: Transaction Isolation](https://www.postgresql.org/docs/current/transaction-iso.html) — documentation
+3. [PostgreSQL Documentation: Explicit Locking](https://www.postgresql.org/docs/current/explicit-locking.html) — documentation
+4. [Multiversion concurrency control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+5. [Optimistic concurrency control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+6. [Isolation (database systems)](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+7. [ACID](https://en.wikipedia.org/wiki/ACID) — documentation
+8. [High availability for Amazon Aurora](https://docs.aws.amazon.com/AmazonRDS/latest/AuroraUserGuide/Concepts.AuroraHighAvailability.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

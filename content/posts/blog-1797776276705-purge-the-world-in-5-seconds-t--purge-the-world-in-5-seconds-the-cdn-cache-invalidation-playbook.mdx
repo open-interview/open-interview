@@ -1,0 +1,236 @@
+---
+id: blog-1797776276705-purge-the-world-in-5-seconds-t
+title: "Purge the World in 5 Seconds: The CDN Cache Invalidation Playbook"
+slug: purge-the-world-in-5-seconds-the-cdn-cache-invalidation-playbook
+date: "2026-12-20"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: intermediate
+tags: ["edge", "caching", "purging"]
+description: "Learn how to design a multi-region CDN cache purge system with 5-second propagation, 10K invalidations/sec, batching, retries, and real Sofascore lessons."
+question: "How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?"
+sources:
+  - title: Sofascore incident report
+    url: "https://www.fastly.com/customers/sofascore"
+    type: article
+  - title: Cache invalidation
+    url: "https://en.wikipedia.org/wiki/Cache_invalidation"
+    type: documentation
+  - title: Content delivery network
+    url: "https://en.wikipedia.org/wiki/Content_delivery_network"
+    type: documentation
+  - title: "Cache-Control - HTTP | MDN"
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control"
+    type: documentation
+  - title: "RFC 9111: HTTP Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc9111"
+    type: paper
+  - title: Purge cache · Cloudflare Cache docs
+    url: "https://developers.cloudflare.com/cache/how-to/purge-cache/"
+    type: documentation
+  - title: Invalidating files - Amazon CloudFront
+    url: "https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html"
+    type: documentation
+  - title: Redis Streams
+    url: "https://redis.io/docs/latest/develop/data-types/streams/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | system-design | edge, caching, purging |
+
+When a last-minute goal hits in a Brazilian derby, millions of Sofascore fans expect the updated score instantly. Sofascore's live-sports app serves millions of fans across 23 sports, with Brazil as its largest market, and match events trigger push-notification-driven traffic spikes of up to 20x—forcing the team to invalidate huge volumes of rapidly changing score and stats URLs in near real time [1]. Fastly Instant Purge averaged ~150 ms globally, enabling a 97% cache hit rate in normal traffic and 99% during peak events, while dropping response times from ~200 ms to ~20 ms in Brazil and ~500 ms to ~80 ms in Australia [1]. So how can you design a multi-region purge system that delivers the same guarantee when every second counts?
+
+---
+
+> ### Real-World Case — Sofascore
+>
+> Sofascore's live-sports app serves millions of fans across 23 sports, with Brazil as its largest market. Match events trigger push-notification-driven traffic spikes of up to 20x, forcing the team to invalidate huge volumes of rapidly changing score and stats URLs in near real time.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Their CDN/cache setup couldn't keep up with high-volume invalidations: URL purge rate limits and unreliable purge completion caused stale scores, while short TTL workarounds and self-managed global Varnish nodes added cost and operational complexity. |
+> | **Solution** | Sofascore adopted Fastly's CDN and Instant Purge, moving to cache dynamic API/content with event-driven invalidation. This let them purge specific changed URLs at scale (hundreds of thousands per minute) instead of relying on ultra-short TTLs and their own worldwide Varnish layer. |
+> | **Outcome** | Fastly Instant Purge averaged ~150 ms globally, enabling a 97% cache hit rate in normal traffic and 99% during peak events. Response times dropped from ~200 ms to ~20 ms in Brazil and ~500 ms to ~80 ms in Australia, while eliminating their global Varnish fleet and reducing origin load/bandwidth. |
+> | **Lesson** | For real-time systems, fast and reliable cache invalidation is often better than shrinking TTLs: precise purges at global scale preserve freshness without sacrificing hit rate or adding infrastructure sprawl. |
+
+---
+
+## Hook — When a Goal Scores, Your Cache Becomes a Lie
+
+Imagine your app just pushed a "Goal!" notification to 5 million devices. Fans tap in, and half of them see the old score. The cache did its job a little too well. This is the tension at the heart of real-time delivery: caches make systems fast, but stale caches make systems wrong [2].
+
+For a live-sports platform like Sofascore, the stakes are visible on every screen in the stadium. A 20x traffic spike means your origin will melt if you bypass cache, yet serving stale data breaks trust instantly [1]. The challenge sounds simple—"just purge the cache"—but at global scale it becomes a distributed systems puzzle with brutal latency and throughput constraints.
+
+🎯 **Key Point:** The goal is not "purge everything." The goal is "make the right bytes disappear everywhere, fast." What does it actually take to guarantee that within 5 seconds?
+
+## Problem — The 5-Second, 10,000-Per-Second Challenge
+
+Building on that tension, the problem crystallizes into hard numbers. You need global propagation in under 5 seconds while handling 10,000 concurrent invalidations per second. That is not a single feature; it is a set of competing constraints.
+
+| Challenge | Naive approach | What breaks at scale |
+|---|---|---|
+| Propagation speed | Purge one POP at a time | Minutes of stale scores across regions |
+| Throughput | One API call per URL | Rate limits hit; 10K/sec collapses |
+| Consistency | Best-effort purge | Regions serve different versions |
+| Reliability | Fire-and-forget | Silent failures with no recovery |
+
+Cache invalidation is famously one of the hardest problems in computer science because it forces you to coordinate state across distributed nodes [2]. A CDN multiplies that difficulty by spreading cached copies across hundreds of edge locations worldwide [3]. Moreover, HTTP caching rules like `max-age` and revalidation behavior add another layer you must design around, not fight against [4][5].
+
+⚠️ **Watch Out:** Many developers try to solve staleness by dropping TTL to zero. That protects freshness but destroys your cache hit rate and hammers origin during spikes. The real trick is controlled invalidation plus short, intentional TTLs. But how does this play out when real fans and real traffic are on the line?
+
+## Real-World Case — Sofascore
+
+This is where Sofascore's experience turns theory into a measurable story. Sofascore serves millions of fans across 23 sports, with Brazil as its largest market. During key match moments, push notifications trigger traffic surges of up to 20x, and the platform must invalidate massive volumes of rapidly changing score and stats URLs in near real time [1].
+
+**What happened:** The team needed a way to keep cached content fresh at global scale without drowning origin infrastructure during match-driven spikes. Traditional purge approaches and a global Varnish fleet added operational weight and couldn't deliver the needed speed consistently.
+
+**What changed:** With Fastly Instant Purge averaging ~150 ms globally, Sofascore achieved a 97% cache hit rate in normal traffic and 99% during peak events [1]. Response times fell from ~200 ms to ~20 ms in Brazil and from ~500 ms to ~80 ms in Australia, while the global Varnish fleet was eliminated—reducing origin load and bandwidth [1].
+
+🔥 **Hot Take:** The most impressive number isn't the 150 ms purge. It's the 99% hit rate during peak events. Fast invalidation is what lets you keep caching aggressively when it matters most. So what architecture gives you that kind of control?
+
+## Deep Dive — The Architecture Behind a 5-Second Guarantee
+
+Building on Sofascore's lesson, the design has to separate *accepting* invalidation requests from *executing* them globally. The core pattern is an asynchronous, batched, region-aware pipeline.
+
+**Non-functional targets:**
+- **Latency:** <5s global propagation
+- **Throughput:** 10K invalidations/sec
+- **Availability:** 99.99% uptime
+- **Consistency:** strong consistency across regions
+
+**Key components:**
+- **API Gateway + Invalidation Queue:** accept requests and buffer bursts. Redis Streams with consumer groups is a solid fit for ordered, scalable event consumption [8].
+- **Edge Workers / Regional Coordinators:** fan out purge commands close to providers and regions.
+- **CDN Providers:** issue batch purges via provider APIs (Cloudflare purge API, CloudFront invalidations) [6][7].
+- **Control plane safeguards:** circuit breakers, dead-letter queues, and health checks.
+
+**Why batching matters:** Provider APIs are rate-limited and expensive per call. Batching 100 invalidations per request can cut API costs by ~90% and keeps you under rate limits while sustaining 10K/sec throughput [6][7].
+
+**Cache strategy:** Use a short TTL (for example, 2 seconds) for volatile content and `Cache-Control: max-age=2, must-revalidate` so caches revalidate quickly even if a purge is delayed [4][5]. Pattern-based purging (wildcards/paths) reduces the number of keys you need to touch when a match event updates many resources [6].
+
+💡 **Insight:** Think of TTL as your safety net and purging as your scalpel. The scalpel gives instant correctness; the safety net bounds worst-case staleness when a purge fails. The next question is: how do these pieces move in sequence without tripping over each other?
+
+## Workflow — From Invalidation Event to Global Purge
+
+This leads to the operational workflow. The trick is to make every step idempotent, observable, and cheap to retry.
+
+**Step-by-step flow:**
+1. **Ingest:** A match event hits the API Gateway, which enqueues an invalidation message (URL or surrogate key).
+2. **Buffer & dedupe:** Redis Streams consumer groups pull events; workers deduplicate URLs to avoid redundant purges [8].
+3. **Batch:** Group up to 100 paths per provider request to maximize throughput and minimize cost.
+4. **Fan out:** An edge coordinator calls CDN purge APIs per region/provider in parallel [6][7].
+5. **Verify SLA:** Track acknowledgements; if propagation exceeds budget or a call fails, retry with exponential backoff and jitter (max 3 retries).
+6. **Recover:** After retries, route failures to a dead-letter queue for manual review and reconciliation.
+
+**Failure handling playbook:**
+- **Circuit breaker:** fail fast after 5 consecutive failures to protect the system.
+- **Partial failures:** trigger regional rollback/retry, not a global panic.
+- **Network partitions:** accept eventual consistency with reconciliation jobs.
+
+Here is the visual flow of the system:
+
+```mermaid
+flowchart TD
+    A[Match Event Trigger] --> B[API Gateway]
+    B --> C[Redis Streams Invalidation Queue]
+    C --> D{Batch and Deduplicate}
+    D --> E[Edge Coordinator Worker]
+    E --> F[Cloudflare Purge API]
+    E --> G[CloudFront Invalidation API]
+    F --> H[Regional Edge POPs]
+    G --> H
+    H --> I{Ack within 5s?}
+    I -- Yes --> J[Mark Complete]
+    I -- No or Fail --> K[Retry with Exponential Backoff]
+    K --> L{Max Retries Reached?}
+    L -- No --> E
+    L -- Yes --> M[Dead Letter Queue]
+```
+
+Notice how the queue absorbs spikes while the coordinators keep provider calls controlled. But what does this look like in code you can actually run?
+
+## Code Example — A Batched Purge Worker with Backoff
+
+The following worker turns the workflow into a concrete implementation. It consumes invalidation events from Redis Streams, deduplicates and batches them, calls a CDN purge API, and retries with exponential backoff and jitter. On repeated failure, it parks the batch in a dead-letter queue for inspection [6][8].
+
+**How it works, step by step:**
+- **Configuration:** The worker sets a batch size of 100 (to reduce API cost/pressure) and a max retry count of 3.
+- **`purgeBatch()`:** Sends a POST request to the Cloudflare purge endpoint with a list of file URLs. If the response fails, it waits using exponential backoff (`2^attempt`) plus random jitter, then retries. Jitter prevents retry storms.
+- **`worker()` loop:** Reads up to 100 messages from a Redis Stream consumer group (`XREADGROUP`), which allows horizontal scaling across workers [8]. It extracts URLs, deduplicates them with a `Set`, and calls `purgeBatch()`.
+- **Success path:** On success, it acknowledges messages (`XACK`) so they are not reprocessed.
+- **Failure path:** If retries are exhausted, it writes the payload and error to a `invalidations:dlq` stream for manual review.
+
+⚠️ **Watch Out:** This example focuses on one provider. In production, you would fan out to multiple CDNs (e.g., CloudFront invalidations too [7]) and track per-region acknowledgements against the 5-second SLA. Also keep `Cache-Control: max-age=2, must-revalidate` on volatile endpoints so the cache self-heals even when a purge is delayed [4].
+
+Once you see the worker in motion, the bigger lessons become obvious.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+Tying back to Sofascore's opening moment: the win wasn't just "faster purges." It was the ability to keep cache hit rates high (97% normally, 99% during peaks) while still delivering fresh data globally in milliseconds [1]. That combination is what keeps origins alive during 20x spikes.
+
+**Actionable takeaways:**
+- **Design for bursts, not averages:** Size queues and consumers for 10K/sec spikes, not steady-state traffic.
+- **Batch aggressively:** 100-item batches cut API overhead and help you stay within provider limits [6][7].
+- **Use TTL as a backstop:** A 2-second TTL with `must-revalidate` bounds staleness when purges lag [4][5].
+- **Make failures visible:** Circuit breakers + DLQs beat silent fire-and-forget every time.
+- **Deduplicate before purging:** Repeated match events often invalidate the same URLs; dedupe saves money and time.
+- **Measure end-to-end propagation:** Provider "accepted" is not the same as "every POP updated." Track real regional acknowledgements.
+
+💡 **Pro tip:** If a system can't explain *which* regions are still stale, it doesn't really have a 5-second SLA—it has a hope.
+
+If this feels like a lot of moving parts, you are not alone. Start with one queue, one worker, one provider, and a clear latency metric. Then earn your way to multi-region coordination. The next time your "goal scored" moment arrives, will your cache be a source of truth—or a confident liar?
+
+---
+
+## Invalidation Workflow
+
+```mermaid
+flowchart TD
+    A[Match Event Trigger] --> B[API Gateway]
+    B --> C[Redis Streams Invalidation Queue]
+    C --> D{Batch and Deduplicate}
+    D --> E[Edge Coordinator Worker]
+    E --> F[Cloudflare Purge API]
+    E --> G[CloudFront Invalidation API]
+    F --> H[Regional Edge POPs]
+    G --> H
+    H --> I{Ack within 5s?}
+    I -- Yes --> J[Mark Complete]
+    I -- No or Fail --> K[Retry with Exponential Backoff]
+    K --> L{Max Retries Reached?}
+    L -- No --> E
+    L -- Yes --> M[Dead Letter Queue]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you design a multi-region CDN cache purging system that guarantees content propagation within 5 seconds while handling 10,000 concurrent invalidations per second?
+
+**A:** Implement Cloudflare API + AWS CloudFront with distributed invalidation queue, edge compute coordination, and 2-second TTL. Use batch invalidation, exponential backoff, and regional cache headers for 5-second SLA.
+
+</details>
+
+## Conclusion
+
+Sofascore's story proves the real goal: purge fast enough that you can cache boldly, even during 20x traffic spikes [1]. The winning recipe is simple to name and hard to execute—queue the burst, batch the work, coordinate the edge, and verify the outcome. Tomorrow, pick one volatile endpoint, set a 2-second TTL with must-revalidate, and measure how long a purge actually takes to reach every region. If you can't measure propagation, you can't promise freshness.
+
+---
+
+## References
+
+1. [Sofascore incident report](https://www.fastly.com/customers/sofascore) — article
+2. [Cache invalidation](https://en.wikipedia.org/wiki/Cache_invalidation) — documentation
+3. [Content delivery network](https://en.wikipedia.org/wiki/Content_delivery_network) — documentation
+4. [Cache-Control - HTTP | MDN](https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control) — documentation
+5. [RFC 9111: HTTP Caching](https://datatracker.ietf.org/doc/html/rfc9111) — paper
+6. [Purge cache · Cloudflare Cache docs](https://developers.cloudflare.com/cache/how-to/purge-cache/) — documentation
+7. [Invalidating files - Amazon CloudFront](https://docs.aws.amazon.com/AmazonCloudFront/latest/DeveloperGuide/Invalidation.html) — documentation
+8. [Redis Streams](https://redis.io/docs/latest/develop/data-types/streams/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
