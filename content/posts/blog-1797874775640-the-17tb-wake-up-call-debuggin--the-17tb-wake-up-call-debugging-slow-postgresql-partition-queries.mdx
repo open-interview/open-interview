@@ -1,0 +1,159 @@
+---
+id: blog-1797874775640-the-17tb-wake-up-call-debuggin
+title: "The 17TB Wake-Up Call: Debugging Slow PostgreSQL Partition Queries"
+slug: the-17tb-wake-up-call-debugging-slow-postgresql-partition-queries
+date: "2026-12-21"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL partitioned queries with EXPLAIN, fix partition pruning, add composite indexes, and avoid real 17TB-scale pitfalls."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: Tines incident report
+    url: "https://www.tines.com/blog/futureproofing-tines-partitioning-a-17tb-table-in-postgresql"
+    type: article
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Multicolumn Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes-multicolumn.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CREATE INDEX"
+    url: "https://www.postgresql.org/docs/current/sql-createindex.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+When Tines's output_payloads table swelled to 17TB and ingested over 6TB a day, the team was staring down PostgreSQL's 32TB per-table limit while cleanup jobs timed out and autovacuum evicted hot data from cache [1]. Their fix was not a bigger server; it was a disciplined partitioning redesign under a live workload serving over 1 billion action runs a week. If a 100M-row partitioned table is still slow for a date-range query, you are facing the same class of problem at a smaller scale. This is the detective story of how to find the real bottleneck and make partitioning pay off.
+
+---
+
+> ### Real-World Case — Tines
+>
+> Tines' output_payloads table was approaching PostgreSQL's 32TB per-table hard limit on its largest cluster at roughly 17TB, ingesting over 6TB a day; cleanup jobs timed out, autovacuum on the JSONB TOAST table evicted hot data from the buffer cache, and they were being pushed onto more expensive hardware. They had to rebuild it as a partitioned event_payloads table under a live workload serving over 1 billion action runs a week, with no acceptable performance regression.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Pick a partition key that kept both critical access patterns fast: point lookups by id/key and date-range queries used for data expiration. EXPLAIN ANALYZE showed the obvious daily created_at partitioning could not prune at all for id lookups — an Append spanning every daily partition with a Sort node above per-partition index scans — while hash partitioning by id made date-range cleanup impractical. |
+> | **Solution** | They evaluated four schemes and chose two-level partitioning: hash by root_story_id into 16 partitions, each sub-partitioned by id into 8 children (128 total), with a composite primary key on (root_story_id, id) and a tenant_id index, and made every query carry root_story_id so the planner could prune to one slice. Date-based expiration was replaced with inline deletes tied to event deletion. When parent-table queries still burned CPU on pg_class/pg_inherits catalog lookups and hash calculations, they reimplemented PostgreSQL's hashint8extended logic in application code to compute the exact child partition name and query it directly. |
+> | **Outcome** | Adding the root_story_id filter cut a point lookup from 95.379 ms (16-partition Append) to 0.041 ms (single index scan). Direct partition routing was 20-40x faster than querying through the parent and removed that read path from database load graphs entirely despite 1B+ weekly action runs; the design also avoided the 32TB wall and hot partitions. |
+> | **Lesson** | Partitioning only helps when the planner can prove which partitions to skip: read the EXPLAIN Append node for partition count, watch for Sort nodes that undo index ordering, and choose the partition key to match the predicates your hottest queries actually carry. At extreme QPS, even the planner's catalog routing overhead can become the bottleneck — sometimes the fastest query addresses the child table directly. |
+
+---
+
+## Hook — When "Partitioned" Still Feels Slow
+
+Picture a dashboard query that should scan one month of data but takes long enough to make on-call sweat. The table is partitioned by date, the indexes exist, and yet latency refuses to budge. Sound familiar? The uncomfortable truth is that partitioning is a structure, not a performance guarantee [2]. Building on this tension, the real question is not "Is the table partitioned?" but "Is the planner actually using that partitioning the way you think it is?" The answer lives in `EXPLAIN`, not in assumptions.
+
+## Problem — Why Partition Pruning Isn't a Magic Switch
+
+The core pain point is a mismatch between query shape and physical layout. A date filter alone may prune partitions, but a second filter like `status = 'completed'` can still force expensive scans, sorts, or bad row estimates. However, the stakes go beyond one slow report: slow queries burn I/O, push hot data out of cache, and turn routine maintenance into timeouts [3]. For teams managing large event tables, this means rising cloud bills and fragile operations. Therefore, the problem to solve is specific: confirm pruning, confirm index usage, and eliminate avoidable work in the plan.
+
+## Real-World Case — Tines
+
+Tines faced this at production scale. Their output_payloads table was approaching PostgreSQL's 32TB per-table hard limit at roughly 17TB, ingesting over 6TB a day; cleanup jobs timed out, autovacuum on the JSONB TOAST table evicted hot data from the buffer cache, and hardware costs were climbing [1]. The team rebuilt it as a partitioned event_payloads table under a live workload serving over 1 billion action runs a week, with no acceptable performance regression. The payoff was concrete: adding a `root_story_id` filter cut a point lookup from 95.379 ms (16-partition Append) to 0.041 ms (single index scan), and direct partition routing was 20-40x faster than querying through the parent [1]. This case shows the lesson clearly: partitioning works when the query gives the planner a precise path.
+
+## Deep Dive — Reading EXPLAIN Like a Performance Detective
+
+Building on the Tines lesson, start with `EXPLAIN (ANALYZE, BUFFERS)` to see what actually ran, not what was expected [3]. First, verify partition pruning: the plan should show only the relevant partitions, not an `Append` over many. If many partitions appear, the filter may not match the partition key or may be non-sargable. Second, check access method: an `Index Scan` or `Bitmap Index Scan` on the filtered columns is usually the goal; a `Seq Scan` on a large partition is a red flag [4]. Third, look for expensive `Sort` or `HashAggregate` nodes and mismatched row estimates, which signal missing indexes or stale stats. Moreover, composite indexes that match the query predicate (for example, `(event_date, status)`) let PostgreSQL jump to the right rows instead of reading and filtering [5]. Finally, consider physical layout: clustering or index-aligned access can reduce random I/O, but it has maintenance trade-offs and locking implications [6].
+
+## Workflow — A Practical Optimization Playbook
+
+This leads to a repeatable workflow you can run tomorrow. Step 1: reproduce the slow query with `EXPLAIN (ANALYZE, BUFFERS)` and capture baseline timing and buffers. Step 2: confirm pruning by checking which partitions appear; if too many show up, rewrite the predicate to align with the partition key [2]. Step 3: inspect scan type and add a composite index that covers the date and secondary filter. Step 4: re-run the plan to confirm fewer buffers, narrower scans, and no surprise sorts. Step 5: validate maintenance impact (autovacuum, index build strategy) so the fix does not create a new bottleneck [7]. The diagram below maps this decision path from query to verified fix.
+
+```mermaid
+flowchart TD
+    A[Incoming date-range query] --> B{Partition pruning effective?}
+    B -- No: many partitions scanned --> C[Align filter with partition key]
+    B -- Yes: few partitions --> D{Index used?}
+    D -- Seq Scan --> E[Create composite index on date + filter]
+    D -- Index/Bitmap Scan --> F{Costly sort or hash?}
+    F -- Yes --> G[Add covering index or evaluate clustering]
+    F -- No --> H[Check stats, buffers, row estimates]
+    C --> I[Run EXPLAIN ANALYZE BUFFERS]
+    E --> I
+    G --> I
+    H --> I
+    I --> J[Fast predictable query]
+```
+
+## Code Example — From Slow Scan to Fast Lookup
+
+Consequently, the fastest way to learn is to compare plans before and after a targeted change. The commands below capture the real plan, add a safe concurrent index, and re-test. Notice the focus on evidence: every change is followed by another `EXPLAIN (ANALYZE, BUFFERS)`. This keeps the optimization honest and prevents "it feels faster" from masquerading as a fix [3][5].
+
+## Lessons Learned — What to Do Before the Next Pager
+
+The journey comes full circle: Tines avoided a hard limit and removed a hot read path not by guessing, but by making the data path explicit [1]. Here is what to carry forward:
+- **Trust the plan, not the schema:** partitioning without pruning is just extra complexity [2].
+- **Index for the full filter:** a composite index on `(event_date, status)` often beats two separate indexes for this pattern [4][5].
+- **Measure buffers and rows:** timing alone hides I/O and estimation bugs [3].
+- **Treat maintenance as part of performance:** autovacuum, index builds, and clustering choices can help or hurt [6][7].
+- **Design for the query path:** when possible, route queries to the right partition directly, as Tines did for dramatic gains [1].
+If this feels overwhelming, you are not alone. Start with one slow query, one `EXPLAIN` plan, and one measurable change. What would the next incident look like if the plan was checked before the traffic spike?
+
+---
+
+## Query Diagnosis Flow
+
+```mermaid
+flowchart TD
+    A[Incoming date-range query] --> B{Partition pruning effective?}
+    B -- No: many partitions scanned --> C[Align filter with partition key]
+    B -- Yes: few partitions --> D{Index used?}
+    D -- Seq Scan --> E[Create composite index on date + filter]
+    D -- Index/Bitmap Scan --> F{Costly sort or hash?}
+    F -- Yes --> G[Add covering index or evaluate clustering]
+    F -- No --> H[Check stats, buffers, row estimates]
+    C --> I[Run EXPLAIN ANALYZE BUFFERS]
+    E --> I
+    G --> I
+    H --> I
+    I --> J[Fast predictable query]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+The moral is simple: partitioning only pays off when the planner can prove it. Start with EXPLAIN (ANALYZE, BUFFERS), make pruning visible, align indexes to the real filter, and measure again. Do that on one slow query today, and the next growth spike will feel like a routine deploy instead of a 3am incident.
+
+---
+
+## References
+
+1. [Tines incident report](https://www.tines.com/blog/futureproofing-tines-partitioning-a-17tb-table-in-postgresql) — article
+2. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+3. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+4. [PostgreSQL Documentation: Indexes](https://www.postgresql.org/docs/current/indexes.html) — documentation
+5. [PostgreSQL Documentation: Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html) — documentation
+6. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+7. [PostgreSQL Documentation: CREATE INDEX](https://www.postgresql.org/docs/current/sql-createindex.html) — documentation
+8. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

@@ -1,0 +1,144 @@
+---
+id: blog-1797875403803-when-10-000-browsers-hit-at-on
+title: "When 10,000 Browsers Hit at Once: Building a Selenium Grid That Refuses to Die"
+slug: when-10-000-browsers-hit-at-once-building-a-selenium-grid-that-refuses-to-die
+date: "2026-12-21"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "Learn how to scale Selenium Grid to 10,000 concurrent sessions with Kubernetes, Redis TTL cleanup, Prometheus monitoring, and multi-DC failover."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Aerokube incident report
+    url: "https://www.slideshare.net/slideshow/selenium-in-kubernetes-lessons-learned/229111001"
+    type: article
+  - title: Selenium Grid Documentation
+    url: "https://www.selenium.dev/documentation/grid/"
+    type: documentation
+  - title: Horizontal Pod Autoscaling
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Resource Management for Pods and Containers
+    url: "https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/"
+    type: documentation
+  - title: Redis EXPIRE Command Documentation
+    url: "https://redis.io/docs/latest/commands/expire/"
+    type: documentation
+  - title: Prometheus Overview
+    url: "https://prometheus.io/docs/introduction/overview/"
+    type: documentation
+  - title: Kubernetes Pod Disruption Budgets
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/disruptions/"
+    type: documentation
+  - title: Circuit Breaker Design Pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+Picture this: your test suite needs 10,000 browsers right now, and every leaked container is quietly eating the cluster alive. That was the reality Aerokube faced while running 5,000+ parallel browsers across five data centers, pushing 2.5 million sessions per day at roughly 4,000 requests per second [1]. Their lesson was blunt: classic Selenium Grid architectures crack under real load. If you are designing test infrastructure that cannot afford to blink, this is the journey from meltdown to 99.9% uptime.
+
+---
+
+> ### Real-World Case — Aerokube
+>
+> Aerokube's team was operating a production Selenium cluster far beyond classic Grid scale: 5,000+ browsers running in parallel across five data centers, about 2.5 million sessions per day, ~4,000 requests/sec, and >2 Gbit/s — 24/7/365. Classic Hub/Node topologies made the hub a single point of failure and a throughput ceiling, and stateful alternatives using shared databases collapsed under Selenium's request load.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Route every WebDriver command to the correct browser in the correct data center at massive concurrency, with no central session store becoming a bottleneck or single point of failure, while keeping session state clean and failure recovery automatic. |
+> | **Solution** | They discarded the central database session store and made the routing layer stateless: Ggr (Go Grid Router, later Moon) embeds an MD5 hash of the target hub URL into the session ID itself and parses it back on every subsequent request to proxy traffic to the right node/region. Browsers run as short-lived isolated containers via Selenoid (later Kubernetes pods), with per-user quota files, region-aware failover, hot-reloaded config, graceful restarts, Telegraf/InfluxDB/Grafana metrics, and S3-backed artifact storage. |
+> | **Outcome** | Sustained 5,000+ parallel browsers, 2.5M sessions/day, ~4,000 rps and >2 Gbit/s across five data centers with round-the-clock operation; Ggr itself serves ~400 rps on ~200 MB RAM from a 6 MB binary (25% more requests and far less memory than the Java predecessor), and fresh containers per session guarantee clean memory/disk state instead of leaking browser junk between tests. |
+> | **Lesson** | At extreme Selenium scale, don't build a bigger hub or add Redis/MongoDB session state — eliminate shared state entirely. Encoding routing information in the session ID makes every proxy instance interchangeable, enabling unlimited horizontal scaling and cross-datacenter failover, while disposable browsers per session solve lifecycle and memory-leak problems for free. |
+
+---
+
+## Hook — The 3 a.m. Test Queue That Never Drains
+
+Imagine a release night where 10,000 automated tests pile up, nodes start timing out, and memory graphs climb like a bad stock chart. Sound familiar? The stakes are not just slow CI; they are delayed releases, flaky signals, and engineers who stop trusting tests. The real question is not "Can Selenium run tests?" It is "Can your Grid survive success?" [2]
+
+## Problem — Why Classic Grids Collapse at Scale
+
+A traditional hub-and-node setup looks simple until concurrency explodes. The hub becomes a traffic cop, a state keeper, and a single point of failure all at once. Consequently, session queues grow, startup latency spikes, and one sick node can poison the pool. However, the nastier enemy is slower: memory leaks. Browser processes, orphaned containers, and stale session metadata accumulate over hours. Therefore, a "working" Grid at noon can be a zombie farm by midnight. The challenge is fourfold: scale to 10,000 concurrent sessions, keep 99.9% uptime, prevent memory leaks, and recover gracefully when nodes or whole data centers fail [2].
+
+## Real-World Case — Aerokube at Planetary Scale
+
+Aerokube's production story makes the problem concrete. Their team operated 5,000+ browsers in parallel across five data centers, handling about 2.5 million sessions per day, ~4,000 requests per second, and more than 2 Gbit/s of traffic, 24/7/365 [1]. Classic Hub/Node topologies hit a throughput ceiling and created a single point of failure. Moreover, stateful alternatives backed by shared databases collapsed under Selenium's request load. The fix was a stateless, lightweight routing layer: Ggr served ~400 requests per second on ~200 MB of RAM from a 6 MB binary, delivering 25% more requests with far less memory than the Java predecessor. Most importantly, fresh containers per session guaranteed clean memory and disk state, turning leaks into a non-issue instead of a recurring incident [1].
+
+## Deep Dive — The Architecture That Makes 10,000 Sessions Boring
+
+Building on Aerokube's lesson, the scalable pattern separates routing, state, and execution. **Execution:** Run browser nodes as Kubernetes pods across multiple availability zones, with CPU/memory limits (for example, 2 GB RAM and 1 CPU per node) and horizontal autoscaling driven by queue depth [3][4]. For 10,000 sessions at 50 sessions per node, the baseline is 200 nodes, or ~400 GB RAM; adding a 30% buffer lands near 520 GB. **Session state:** Store session metadata in a Redis cluster with TTL-based expiration, connection pooling, and periodic cleanup scans so orphaned keys cannot linger [5]. **Observability:** Export node and session metrics to Prometheus and visualize trends in Grafana, alerting at 80% memory usage and tracking session duration [6]. **Resilience:** Use circuit breakers to isolate failing nodes, weighted round-robin for routing, and multi-AZ failover to keep session initiation under a P99 of 2 seconds. The result is not magic; it is controlled blast radius.
+
+## Workflow — From Request to Clean Teardown
+
+This leads to a concrete workflow. First, a global load balancer routes each test request to the nearest healthy region. Next, a stateless router checks node health via `/status` every 10 seconds and removes nodes after three consecutive failures. Then, a session record is written to Redis with a TTL before the test is dispatched to a pod. Meanwhile, Prometheus scrapes metrics and triggers autoscaling when queues grow [3][6]. If a node misbehaves, a circuit breaker opens for a 30-second recovery window, preventing retry storms [8]. Finally, sidecar cleanup and rolling weekly restarts drain old pods while Pod Disruption Budgets preserve at least 85% capacity during updates [7]. The diagram below shows the flow.
+
+```text
+See diagram field for the Mermaid architecture flow.
+```
+
+## Code Example — Session Lifecycle with Self-Healing TTLs
+
+The following Python snippet illustrates the core lifecycle: register a session, enforce a TTL, gate routing with health checks, and sweep missing TTLs. It is small on purpose, but the pattern scales when paired with Kubernetes autoscaling and sidecar cleanup [5]. Notice how every session gets an expiration by default, so a crashed worker cannot leak state forever. The health check acts as a simple circuit-breaker signal: unhealthy nodes are skipped before they waste test time. In production, the same logic lives behind a router and a metrics pipeline, but the invariants remain identical.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The journey comes full circle: Aerokube's pain proves that scale punishes hidden state [1]. First, treat browser sessions as cattle, not pets—fresh containers per session eliminate an entire class of leaks. Second, make expiration the default; TTLs, quotas, and rolling restarts are cheaper than forensic debugging [5][7]. Third, design for failure as a normal event: circuit breakers, health checks, and multi-DC routing keep tests moving when hardware does not [8]. If this feels overwhelming, you are not alone. Start small: add TTLs, add memory alerts at 80%, then automate cleanup. The payoff is a Grid that stays boring at 10,000 sessions—and boring is exactly what reliable infrastructure should feel like.
+
+---
+
+## Multi-DC Selenium Grid Flow
+
+```mermaid
+graph TD
+    A[Test Clients] --> B[Global Load Balancer]
+    B --> C1[Stateless Router DC1]
+    B --> C2[Stateless Router DC2]
+    C1 --> D[Redis Session Store + TTL]
+    C2 --> D
+    D --> E1[K8s Auto-Scaled Node Pool DC1]
+    D --> E2[K8s Auto-Scaled Node Pool DC2]
+    E1 --> F1[Browser Pod + Sidecar Cleanup]
+    E2 --> F2[Browser Pod + Sidecar Cleanup]
+    F1 --> G[Prometheus Metrics]
+    F2 --> G
+    G --> H[Grafana Alerts 80% Memory]
+    G --> I[HPA Scale on Queue Depth]
+    C1 -. health fail / circuit open .-> X[Isolate Unhealthy Node]
+    C2 -. health fail / circuit open .-> X
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+A 10,000-session Selenium Grid does not need heroics; it needs boring, disciplined mechanics. Use stateless routing, ephemeral browser containers, TTL-backed session state, and metrics-driven autoscaling. Do that, and the next release night becomes just another Tuesday—no pager, no mystery leaks, no drama.
+
+---
+
+## References
+
+1. [Aerokube incident report](https://www.slideshare.net/slideshow/selenium-in-kubernetes-lessons-learned/229111001) — article
+2. [Selenium Grid Documentation](https://www.selenium.dev/documentation/grid/) — documentation
+3. [Horizontal Pod Autoscaling](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+4. [Resource Management for Pods and Containers](https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/) — documentation
+5. [Redis EXPIRE Command Documentation](https://redis.io/docs/latest/commands/expire/) — documentation
+6. [Prometheus Overview](https://prometheus.io/docs/introduction/overview/) — documentation
+7. [Kubernetes Pod Disruption Budgets](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) — documentation
+8. [Circuit Breaker Design Pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
