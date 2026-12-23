@@ -1,0 +1,203 @@
+---
+id: blog-1798040101296-the-483-million-row-wake-up-ca
+title: "The 483-Million-Row Wake-Up Call: Debugging Slow Partitioned Queries"
+slug: the-483-million-row-wake-up-call-debugging-slow-partitioned-queries
+date: "2026-12-23"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["explain", "query-plan", "partitioning"]
+description: "Learn how to debug slow PostgreSQL partitioned queries using EXPLAIN, partition pruning checks, composite indexes, and real GitLab incident lessons."
+question: You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+sources:
+  - title: GitLab incident report
+    url: "https://gitlab.com/gitlab-org/gitlab/-/merge_requests/252311"
+    type: article
+  - title: "PostgreSQL Documentation: EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/sql-explain.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Table Partitioning"
+    url: "https://www.postgresql.org/docs/current/ddl-partitioning.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Multicolumn Indexes"
+    url: "https://www.postgresql.org/docs/current/indexes-multicolumn.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: CLUSTER"
+    url: "https://www.postgresql.org/docs/current/sql-cluster.html"
+    type: documentation
+  - title: "PostgreSQL Documentation: Using EXPLAIN"
+    url: "https://www.postgresql.org/docs/current/using-explain.html"
+    type: documentation
+  - title: "Wikipedia: Partition (database)"
+    url: "https://en.wikipedia.org/wiki/Partition_(database)"
+    type: documentation
+  - title: "Wikipedia: Query plan"
+    url: "https://en.wikipedia.org/wiki/Query_plan"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | explain, query-plan, partitioning |
+
+On August 27, 2026, GitLab.com hit incident INC-13566: CPU on its `patroni-sec` PostgreSQL cluster saturated and Pipeline Details pages returned widespread HTTP 500s and timeouts [1]. The trigger looked harmless—a routine `pipeline.security_findings.exists?` check on a multi-hundred-million-row `security_findings` table partitioned by list on `partition_number`—but the planner turned it into a parallel sequential scan over roughly 483 million rows [1]. If you have ever trusted partitioning to make a query fast by default, this story is your warning label. What follows is a practical journey from panic to a 7x planning-time win, and the exact EXPLAIN signals you can use to avoid the same trap.
+
+---
+
+> ### Real-World Case — GitLab
+>
+> On August 27, 2026, GitLab.com hit INC-13566: CPU on its `patroni-sec` PostgreSQL cluster saturated and Pipeline Details pages returned widespread HTTP 500s and timeouts. The trigger was a routine `pipeline.security_findings.exists?` check on the multi-hundred-million-row `security_findings` table, partitioned by list on `partition_number`, which the planner turned into a parallel sequential scan over roughly 483 million rows.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Two compounding failures destroyed the query plan: the ORM-generated query carried no `partition_number` predicate, so PostgreSQL could not prune and had to fan out across every partition; and newly rotated leaf partitions (`security_findings_346`, `_347`) had `reltuples = -1` because `analyze_interval` was unset and autoanalyze was stalled by an autovacuum anti-wraparound livelock, so the planner mis-estimated rows and chose a parallel seq scan over hundreds of millions of rows instead of the existing per-partition `scan_id` indexes. |
+> | **Solution** | Immediate mitigation was a manual `ANALYZE` on the two statless partitions, which restored index scans. Permanent fixes added `by_partition_number(first_scan.findings_partition_number)` so the partition key is in the WHERE clause (pruning to the single partition guaranteed to hold a pipeline's findings), short-circuited no-scan pipelines without touching `security_findings`, set `analyze_interval: 1.day` so rotated partitions get stats promptly, and added a CI query analyzer to block future unpartitioned scans. |
+> | **Outcome** | EXPLAIN on the incident query went from an Append over 29 partitions with 34.763 ms planning time to a single-partition Index Scan with 4.966 ms planning time (~7x faster planning) and execution dropping from 0.421 ms to 0.056 ms; in the wider production comparison, 66 partitions pruned to 1 (~31.5 ms to ~4.2 ms total). The ~483M-row sequential scan, CPU saturation, and HTTP 500s on pipeline pages were eliminated. |
+> | **Lesson** | Partitioning is only an optimization when the planner can prove which partitions to skip — and an index on every partition is useless if a missing partition-key predicate or stale/missing statistics convinces the planner to sequentially scan them all. Always read the Append node and the row estimates in EXPLAIN (ANALYZE, BUFFERS): verify pruning, verify index vs. sequential scan choice, and ensure new partitions are ANALYZEd; treat unpartitioned scans as a CI-testable bug. |
+
+---
+
+## Hook — When Partitioning Gives You a False Sense of Safety
+
+Picture a partitioned table with 100 million rows, a tidy date filter, and a query that still crawls. Sounds familiar? Many developers assume partitioning alone guarantees speed, but partitioning only helps when the planner can actually skip irrelevant partitions and when each remaining partition has the right access path [2][3]. In GitLab's case, a simple existence check exploded into a 483-million-row scan that hammered CPU and broke user-facing pipeline pages [1]. The stakes were real: production errors, saturated database nodes, and an on-call scramble. So what went wrong—and how can you spot it before your pager goes off?
+
+## Problem — The Slow Query That "Should" Be Fast
+
+The core pain point is deceptive performance: a query filters on a date range, the table is partitioned by date, yet latency stays high. However, partitioning is not a magic index; it is a data organization strategy that depends on pruning, statistics, and compatible query predicates [3][7]. When any of those fail, PostgreSQL may fall back to scanning far more data than expected.
+
+Here is what you need to check first when the query drags:
+- **Partition pruning:** Did the planner eliminate irrelevant partitions, or did it build an Append over many of them? [3]
+- **Access method:** Is each partition using an index scan, or a sequential scan over millions of rows? [2][6]
+- **Expensive operators:** Are there sorts, hash aggregates, or large buffers reads driving cost? [6]
+- **Predicate alignment:** Does the WHERE clause match the partition key and available indexes? [4]
+
+| Symptom in EXPLAIN | What it often means | Why you should care |
+|---|---|---|
+| Many partitions in Append | Pruning failed or was partial | You read data you don't need |
+| Seq Scan on huge partition | Missing/unused index | CPU and I/O spike under load |
+| High planning time | Complex plan across many partitions | Latency grows before execution even starts |
+| Sort/Hash Aggregate on large set | No supporting index order | Memory pressure and slow responses |
+
+⚠️ **Watch Out:** A "fast" local test on a small dataset can hide a planning-and-scan disaster in production. The real question is not "Does it return rows?" but "How many rows and partitions did it touch to get there?"
+
+## Real-World Case — GitLab's Partition Pruning Near-Miss
+
+Building on that problem, GitLab's INC-13566 shows how quickly assumptions break at scale [1]. The affected query hit `security_findings`, a table with hundreds of millions of rows partitioned by list on `partition_number`. The planner chose a parallel sequential scan across roughly 483 million rows, saturating CPU on the `patroni-sec` PostgreSQL cluster and causing HTTP 500s/timeouts on Pipeline Details pages [1].
+
+The fix was not exotic hardware—it was better alignment between the query, partitioning, and indexing strategy. After the change, EXPLAIN moved from an Append over 29 partitions with 34.763 ms planning time to a single-partition Index Scan with 4.966 ms planning time (~7x faster planning), and execution dropped from 0.421 ms to 0.056 ms [1]. In a wider production comparison, 66 partitions were pruned to 1 (about 31.5 ms down to ~4.2 ms total) [1]. 
+
+🔥 **Hot Take:** Partitioning without pruning verification is just organized pain. The win came from reading the plan, not guessing.
+
+## Deep Dive — Reading EXPLAIN Like a Performance Detective
+
+This leads to the core skill: interpreting `EXPLAIN (ANALYZE, BUFFERS)` as a story about what PostgreSQL actually did [2][6][8]. Start at the top-level plan and ask three questions: how many partitions survived, how were rows fetched, and where did time go?
+
+1. **Verify partition pruning.** Look for an `Append` node listing many partitions. If your WHERE clause filters on the partition key (for example, a date range on a date-partitioned table), you should see only relevant partitions. If not, the planner cannot prune, and every extra partition adds planning and scanning overhead [3][8].
+2. **Check index utilization.** A `Seq Scan` on a large partition is a red flag when a selective predicate exists. A healthy plan often shows an `Index Scan` or `Bitmap Index Scan` using a composite index that matches the filter order [4][6].
+3. **Hunt expensive operators.** Sorts, hash aggregates, and large buffer hits reveal hidden costs. If the query needs ordered rows or groups, an index that matches the predicate and sort/group keys can remove extra work [4].
+4. **Consider clustering and correlation.** If rows with similar dates are physically scattered, even an index scan can read many pages. Clustering (or maintaining good physical correlation) can improve locality, but it is an operational trade-off because `CLUSTER` locks and rewrites data [5].
+
+💡 **Insight:** The planner is not "wrong" in a vacuum—it chooses based on statistics and predicates. Your job is to make the cheap plan the obvious plan [8]. Curious how to turn that insight into a repeatable workflow?
+
+## Workflow — A Repeatable Triage Playbook
+
+Consequently, the fastest path from "slow" to "solved" is a disciplined workflow. Use the diagram below as your mental model: confirm pruning, confirm access path, then reshape indexes and data layout.
+
+```mermaid
+flowchart TD
+    A[Query with date range + filter] --> B{Partition pruning effective?}
+    B -->|No: many partitions| C[Append across partitions]
+    C --> D[Seq Scan on large partitions]
+    D --> E[CPU spikes / timeouts]
+    B -->|Yes: 1-few partitions| F[Index or Bitmap Index Scan]
+    F --> G[Composite index matches predicates]
+    G --> H[Low latency response]
+    E --> I[Run EXPLAIN ANALYZE BUFFERS]
+    I --> J[Add composite index / align partition key]
+    J --> K[Recheck plan and timing]
+    K --> B
+```
+
+Step-by-step workflow:
+- **Step 1: Capture the real plan.** Run `EXPLAIN (ANALYZE, BUFFERS)` with production-like parameters. Don't guess from schema alone [2][6].
+- **Step 2: Confirm pruning.** Ensure the filter on the partition key is literal/compatible so PostgreSQL can prune partitions early [3].
+- **Step 3: Fix access paths.** Create a composite index that matches the query pattern, typically `(partition_or_date_key, selective_filter_column)` for equality/range filters [4].
+- **Step 4: Validate wins.** Compare planning time, execution time, buffers, and scanned partitions before/after—just like GitLab's 29-to-1 partition drop [1].
+- **Step 5: Reassess layout.** If index scans still touch too many pages, evaluate clustering or maintenance strategies for better correlation [5].
+
+🎯 **Key Point:** Treat every fix as a hypothesis. The EXPLAIN plan is your before/after lab report.
+
+## Code Example — From Seq Scan to Targeted Index Scan
+
+Now for the hands-on part. The example below mirrors the investigation pattern: inspect the plan, add a composite index that matches the filter, and recheck the plan. It uses `psql` so you can run it directly against a PostgreSQL database.
+
+Key moves to notice:
+- The EXPLAIN includes `ANALYZE, BUFFERS` to expose real timing and I/O [2][6].
+- The composite index follows the query predicate (`event_date`, then `status`) to support range + equality filtering [4].
+- `CREATE INDEX CONCURRENTLY` avoids blocking writes in production-like environments (a practical operational choice).
+- A follow-up EXPLAIN confirms pruning and index usage instead of assuming success.
+
+If the plan still shows many partitions, the next check is whether the filter on the partition key is written in a form the planner can prune [3][8]. Ready to see the pattern in code?
+
+## Lessons Learned — Make the Fast Plan the Easy Plan
+
+Finally, tie the journey back to where it started: GitLab didn't suffer because partitioning is broken; they suffered because the planner took an expensive path until the query and access strategy were aligned [1]. The same lesson applies to your 100M-row date-partitioned table.
+
+Actionable takeaways to apply tomorrow:
+- **Trust, but verify pruning.** Always confirm partition pruning in EXPLAIN; don't infer it from table DDL [3].
+- **Index for the real query.** Build composite indexes that match your WHERE clause and common filters (e.g., `(event_date, status)`) [4].
+- **Measure with buffers and timing.** Use `EXPLAIN (ANALYZE, BUFFERS)` to see the true cost, not just estimates [2][6].
+- **Watch planning overhead.** Many partitions can hurt planning time even before execution; fewer scanned partitions means less planner work [1][8].
+- **Treat layout as a lever.** Consider clustering/correlation when index scans still read too many pages, but weigh maintenance costs [5].
+
+If this feels overwhelming, you are not alone. Most teams learn this lesson the hard way—usually under load. The memorable insight to share with your team: **partitioning is only a performance feature when EXPLAIN proves it is.** What will your next slow query reveal when you read its plan line by line?
+
+---
+
+## Partition Pruning Triage Flow
+
+```mermaid
+flowchart TD
+    A[Query with date range + filter] --> B{Partition pruning effective?}
+    B -->|No: many partitions| C[Append across partitions]
+    C --> D[Seq Scan on large partitions]
+    D --> E[CPU spikes / timeouts]
+    B -->|Yes: 1-few partitions| F[Index or Bitmap Index Scan]
+    F --> G[Composite index matches predicates]
+    G --> H[Low latency response]
+    E --> I[Run EXPLAIN ANALYZE BUFFERS]
+    I --> J[Add composite index / align partition key]
+    J --> K[Recheck plan and timing]
+    K --> B
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You have a PostgreSQL table with 100M rows partitioned by date. A query filtering on a specific date range is still slow. What would you check in the EXPLAIN plan and how would you optimize it?
+
+**A:** Check partition pruning effectiveness, index utilization patterns, and expensive sort operations. Create composite indexes on (date, filtered_columns) and evaluate clustering strategies for optimal data access.
+
+</details>
+
+## Conclusion
+
+When a partitioned query is slow, the answer is rarely "add more hardware" and almost always "read the plan." Start with `EXPLAIN (ANALYZE, BUFFERS)`, prove partition pruning, confirm index usage, and align your composite index with the real WHERE clause. Do this before the next incident, and you'll turn a 483-million-row surprise into a predictable, millisecond-level query.
+
+---
+
+## References
+
+1. [GitLab incident report](https://gitlab.com/gitlab-org/gitlab/-/merge_requests/252311) — article
+2. [PostgreSQL Documentation: EXPLAIN](https://www.postgresql.org/docs/current/sql-explain.html) — documentation
+3. [PostgreSQL Documentation: Table Partitioning](https://www.postgresql.org/docs/current/ddl-partitioning.html) — documentation
+4. [PostgreSQL Documentation: Multicolumn Indexes](https://www.postgresql.org/docs/current/indexes-multicolumn.html) — documentation
+5. [PostgreSQL Documentation: CLUSTER](https://www.postgresql.org/docs/current/sql-cluster.html) — documentation
+6. [PostgreSQL Documentation: Using EXPLAIN](https://www.postgresql.org/docs/current/using-explain.html) — documentation
+7. [Wikipedia: Partition (database)](https://en.wikipedia.org/wiki/Partition_(database)) — documentation
+8. [Wikipedia: Query plan](https://en.wikipedia.org/wiki/Query_plan) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

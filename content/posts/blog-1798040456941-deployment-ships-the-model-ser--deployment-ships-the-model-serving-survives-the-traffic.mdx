@@ -1,0 +1,243 @@
+---
+id: blog-1798040456941-deployment-ships-the-model-ser
+title: Deployment Ships the Model. Serving Survives the Traffic.
+slug: deployment-ships-the-model-serving-survives-the-traffic
+date: "2026-12-23"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Learn the difference between ML model deployment and serving, with Netflix lessons, trade-offs, workflow, and a practical Python inference API example."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/inference-in-netflixs-model-serving-from-classical-ml-to-llms-28ba6b9b08f1"
+    type: article
+  - title: MLOps - Wikipedia
+    url: "https://en.wikipedia.org/wiki/MLOps"
+    type: documentation
+  - title: Kubernetes Deployments Documentation
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+    type: documentation
+  - title: MLflow GitHub Repository
+    url: "https://github.com/mlflow/mlflow"
+    type: documentation
+  - title: Amazon SageMaker Documentation
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html"
+    type: documentation
+  - title: TensorFlow Serving GitHub Repository
+    url: "https://github.com/tensorflow/serving"
+    type: documentation
+  - title: TorchServe GitHub Repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML GitHub Repository
+    url: "https://github.com/bentoml/BentoML"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+Netflix's model serving platform pushes roughly 1 million requests per second across hundreds of model types, from gradient-boosted trees to LLMs [1]. When its legacy in-process Java inference setup hit a wall—serving just 89 req/s with ~7.9s p99 latency on a 16 MB recommendation workload—it exposed a costly truth: deploying a model and serving a model are not the same job [1]. If you've ever shipped a model that "worked in staging" but crumbled under real traffic, this distinction is the difference between a smooth launch and a 3 a.m. incident.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix's model serving platform handles roughly 1 million requests per second across hundreds of model types, from logistic regression and gradient-boosted trees to deep learning and LLMs. For years, inference ran in-process inside its Java microservices via JNI bindings to LibTorch/TensorFlow, shipping weights and workflow code as a single artifact.
+>
+> | | |
+> |---|---|
+> | **Challenge** | The Java-first, in-process design stopped scaling: only JVM-reachable runtimes were usable (Triton and vLLM were impossible), request threads and runtime pools competed for the same cores, and off-heap weights/tensors grew while the JVM heap looked healthy until the OS killed the process. Scaling inference meant scaling the entire application, and every framework upgrade required a matching JNI binding upgrade. |
+> | **Solution** | Netflix split model serving (workflow, feature retrieval, routing, post-processing) from the inference step, moving inference to a dedicated Model Scoring Service cluster using pluggable engines (Triton for CPU/GPU DNNs, Python backend, vLLM for LLMs) behind a contract-based gRPC API, then unified it with a single control plane that deploys and rolls back both clusters as a unit using the standard KServe V2 Open Inference Protocol and OpenAI-compatible API for LLMs. Packaging now emits a workflow artifact and an engine-ready inference artifact under one model version, with offline contract validation, shadow canaries, gated dual-cluster deployment, and cross-cluster health checks. |
+> | **Outcome** | On a 16 MB, 55,000-candidate recommendation workload at 120 offered requests/s, legacy JVM JNI inference served only 89 req/s with ~7.9s p99 latency and ~1.7% errors, while the split-out native runtime handled the full offered load with the same 256 CPUs. Counterintuitively, the network hop to remote inference added only ~2 ms of a 681 ms p50; most of the 161 ms gap versus co-located inference came from queueing and thread contention inside the inference cluster. After tuning chunk size (8,000→6,000 candidates) and model instances per pod (24→32) with ~16% more CPUs, remote inference improved p50 from 681 to 609 ms and p99 from 3,464 to 2,345 ms, while gaining independent scaling and GPU support. |
+> | **Lesson** | Deployment and serving are separate axes of control: decoupling the inference runtime from the application lets you change engines, hardware, batching, and scaling independently, but it creates a second control plane that must coordinate artifact versioning, routing, canaries, and atomic rollback. And before paying for a remote hop, measure it—the bottleneck is usually resource contention and queueing inside the serving tier, not the network. |
+
+---
+
+## Hook — The 89 Requests-Per-Second Wake-Up Call
+
+Picture a recommendation system with 55,000 candidates per request, a 16 MB payload, and 120 requests per second hitting the door. On paper, the model is ready. In production, Netflix's legacy JVM JNI inference path could only handle 89 req/s while p99 latency ballooned to ~7.9 seconds and errors crept to ~1.7% [1]. The surprising part? Moving inference to a remote native runtime handled the full offered load on the same 256 CPUs. The network hop added only ~2 ms of a 681 ms p50; most of the pain came from queueing and thread contention [1]. That gap is where model deployment ends and model serving begins.
+
+## Problem — Two Words Teams Use Interchangeably (and Pay For)
+
+Many teams say "deploy the model" when they mean two different things: getting the model into production safely, and making it answer predictions reliably under load. Blurring them creates predictable failures. A clean CI/CD rollout means nothing if the inference API melts at peak traffic. A fast API means nothing if no one can roll back a bad model version.
+
+Here is the core tension:
+
+- **Model deployment** is about delivery: packaging, infrastructure, CI/CD, configuration, monitoring, and rollback [2][3].
+- **Model serving** is about runtime behavior: inference APIs, request routing, model loading, batching, versioning, and autoscaling [2][6].
+
+Sound familiar? A model passes offline evaluation, gets promoted, and then latency spikes because cold starts, thread pools, or GPU memory were never part of the plan. The stakes are real: user experience, infrastructure cost, and trust in ML systems all ride on getting both sides right.
+
+## Real-World Case — Netflix Splits Inference from the Monolith
+
+Netflix's recommendation and personalization stack runs across hundreds of model types, serving roughly 1 million requests per second [1]. For years, inference lived in-process inside Java microservices using JNI bindings to LibTorch and TensorFlow, shipping model weights and workflow code as one artifact. That deployment convenience came with a serving tax.
+
+On the 16 MB, 55,000-candidate workload at 120 offered req/s, the legacy JVM JNI path delivered only 89 req/s with ~7.9s p99 latency and ~1.7% errors. The split-out native runtime handled the full offered load with the same 256 CPUs [1]. After tuning chunk size (8,000 to 6,000 candidates) and model instances per pod (24 to 32) with ~16% more CPUs, remote inference improved p50 from 681 ms to 609 ms and p99 from 3,464 ms to 2,345 ms [1]. The payoff was not just speed: it unlocked independent scaling and GPU support. The lesson is sharp—deployment packaging choices can quietly become serving bottlenecks.
+
+## Deep Dive — Deployment vs. Serving: The Real Trade-offs
+
+Building on Netflix's experience, the difference becomes clearer when you map responsibilities and trade-offs side by side.
+
+| Dimension | Model Deployment | Model Serving |
+|---|---|---|
+| Primary goal | Ship models safely and repeatably | Return predictions fast and reliably |
+| Core work | CI/CD, infra provisioning, registries, rollout/rollback | Inference API, batching, routing, caching, autoscaling |
+| Common tools | Kubernetes, Docker, Terraform, MLflow, SageMaker [3][4][5] | FastAPI/gRPC, TensorFlow Serving, TorchServe, BentoML [6][7][8] |
+| Failure mode | Bad rollout, config drift, broken pipeline | Timeouts, cold starts, overload, version mismatch |
+| Key metrics | Deploy success rate, rollback time, drift alerts | p50/p99 latency, QPS, error rate, GPU/CPU utilization |
+
+**Key trade-offs to watch:**
+- **Latency vs. throughput:** Real-time APIs optimize for sub-100 ms responses; batch scoring can tolerate seconds but wins on efficiency [2].
+- **Batch vs. real-time inference:** Batching boosts GPU utilization, but it can add queueing delay—exactly the kind of contention Netflix had to tune down [1].
+- **Cold starts vs. cost:** Keeping models warm cuts latency but burns resources; aggressive scale-to-zero saves money but hurts first-request time.
+- **Coupled vs. decoupled runtime:** In-process inference is simple to deploy, but a separate serving layer scales and evolves independently [1][6].
+
+The practical rule: deployment answers "How does the right model get to production?" Serving answers "How does the right prediction get back on time?"
+
+## Workflow — From Training to Traffic
+
+This leads to a workflow where deployment and serving are connected but owned as distinct stages. A healthy ML system treats the model artifact as a contract: deployment produces it, serving consumes it [4][5].
+
+1. **Train and evaluate:** Produce a versioned model artifact and metadata.
+2. **Package and register:** Store the model, dependencies, and schema in a registry (for example, via MLflow) [4].
+3. **Deploy infrastructure:** Provision containers, clusters, secrets, and policies with Kubernetes/Terraform and controlled rollouts [3].
+4. **Load and serve:** A model server exposes `/predict` and `/health`, handles version routing, and warms instances [6][7][8].
+5. **Scale and observe:** Autoscale on QPS/latency, monitor p99 and errors, and roll back bad versions quickly [3][5].
+
+The diagram below shows the handoff point where deployment ends and serving takes over.
+
+flowchart TD
+  A[Train & Evaluate Model] --> B[Package Artifact + Metadata]
+  B --> C[Model Registry]
+  C --> D[CI/CD Pipeline]
+  D --> E[Kubernetes / Infra Rollout]
+  E --> F[Model Server Load]
+  F --> G[Inference API /predict]
+  G --> H[Routing + Versioning]
+  H --> I[Autoscaling + Monitoring]
+  I --> J{Healthy?}
+  J -- Yes --> K[Client Responses]
+  J -- No --> L[Rollback / Scale / Tune]
+  L --> D
+
+Notice the feedback loop: serving signals (latency, errors, saturation) should drive deployment decisions like rollback or resizing. That loop is the operational heartbeat of MLOps [2].
+
+## Code Example — A Small Serving API with Deployment-Aware Hooks
+
+The workflow becomes concrete with a minimal serving layer. The example below uses FastAPI-style patterns to show serving concerns (health checks, model loading, latency, versioned responses) while respecting a deployment concern (version injected by the environment) [6].
+
+```python
+from fastapi import FastAPI
+from pydantic import BaseModel
+import os
+import time
+
+app = FastAPI()
+
+# Deployment concern: version is injected at deploy time (env/config)
+MODEL_VERSION = os.getenv("MODEL_VERSION", "v1.2.0")
+model = None
+
+class PredictRequest(BaseModel):
+    features: list[float]
+
+@app.on_event("startup")
+def load_model():
+    """Serving concern: load once at startup to reduce cold-start latency."""
+    global model
+    # Replace with a real loader (joblib.load, torch.jit.load, etc.)
+    model = lambda features: sum(features) / max(len(features), 1)
+
+@app.get("/health")
+def health():
+    """Serving concern: orchestration uses this for readiness/rollouts."""
+    return {"status": "ok", "model_version": MODEL_VERSION}
+
+@app.post("/predict")
+def predict(req: PredictRequest):
+    """Serving concern: fast, versioned inference response."""
+    start = time.perf_counter()
+    prediction = model(req.features)  # run inference
+    latency_ms = (time.perf_counter() - start) * 1000
+    return {
+        "model_version": MODEL_VERSION,
+        "prediction": prediction,
+        "latency_ms": round(latency_ms, 2),
+    }
+```
+
+**What this shows:**
+- `MODEL_VERSION` comes from the deployment environment, making rollouts and rollbacks traceable.
+- `load_model()` warms the model at startup, reducing cold-start penalties.
+- `/health` gives Kubernetes or a load balancer a clear readiness signal [3].
+- `/predict` returns latency and version, which are essential serving metrics for debugging and safe rollouts [2][6].
+
+In production, teams typically swap the placeholder with a real model server or framework like TensorFlow Serving, TorchServe, or BentoML when concurrency, batching, and GPU scheduling get serious [6][7][8].
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The Netflix story lands on a simple but expensive lesson: a model artifact can be "deployed" and still be nowhere near "servable." The fix is not more heroics; it's clearer boundaries.
+
+**Key takeaways:**
+- **Separate responsibilities:** Treat deployment as delivery and serving as runtime performance. Design and monitor them separately [2].
+- **Measure what matters:** Track deploy success and rollback time, but also p50/p99 latency, QPS, error rate, and saturation [1][3].
+- **Plan for load shape:** Candidate size, batching, and thread contention can dominate latency more than network hops [1].
+- **Make versioning boring:** Inject versions, expose them in responses, and keep rollback one command away [4][5].
+- **Choose tools by bottleneck:** Use Kubernetes/MLflow/SageMaker for delivery; use TensorFlow Serving/TorchServe/BentoML/FastAPI for inference behavior [3][4][5][6][7][8].
+
+If this feels like a lot, you're not alone. Most ML outages aren't caused by exotic math—they're caused by blurry ownership between "shipped" and "works under load." The next time a model goes to production, ask one question before celebrating: can it serve the traffic you actually expect?
+
+---
+
+## Deployment-to-Serving Workflow
+
+```mermaid
+flowchart TD
+  A[Train & Evaluate Model] --> B[Package Artifact + Metadata]
+  B --> C[Model Registry]
+  C --> D[CI/CD Pipeline]
+  D --> E[Kubernetes / Infra Rollout]
+  E --> F[Model Server Load]
+  F --> G[Inference API /predict]
+  G --> H[Routing + Versioning]
+  H --> I[Autoscaling + Monitoring]
+  I --> J{Healthy?}
+  J -- Yes --> K[Client Responses]
+  J -- No --> L[Rollback / Scale / Tune]
+  L --> D
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+Deployment gets a model into production; serving keeps it alive under real traffic. Netflix's lesson is that the boundary matters: packaging choices can become latency problems, and runtime signals should drive rollout decisions. Before the next launch, define who owns CI/CD and who owns p99 latency, then test both. The fastest model is useless if it can't be shipped safely—or served on time.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/inference-in-netflixs-model-serving-from-classical-ml-to-llms-28ba6b9b08f1) — article
+2. [MLOps - Wikipedia](https://en.wikipedia.org/wiki/MLOps) — documentation
+3. [Kubernetes Deployments Documentation](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) — documentation
+4. [MLflow GitHub Repository](https://github.com/mlflow/mlflow) — documentation
+5. [Amazon SageMaker Documentation](https://docs.aws.amazon.com/sagemaker/latest/dg/whatis.html) — documentation
+6. [TensorFlow Serving GitHub Repository](https://github.com/tensorflow/serving) — documentation
+7. [TorchServe GitHub Repository](https://github.com/pytorch/serve) — documentation
+8. [BentoML GitHub Repository](https://github.com/bentoml/BentoML) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

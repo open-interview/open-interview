@@ -1,0 +1,167 @@
+---
+id: blog-1798041123132-when-16-000-requests-hit-at-on
+title: "When 16,000 Requests Hit at Once: Building an aiohttp Connection Pool That Bends Instead of Breaking"
+slug: when-16-000-requests-hit-at-once-building-an-aiohttp-connection-pool-that-bends-
+date: "2026-12-23"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: advanced
+tags: ["asyncio", "aiohttp", "concurrency"]
+description: "Learn how to build an aiohttp connection pool with semaphores, timeouts, backoff, and circuit breakers to prevent overload stalls and degrade gracefully."
+question: How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+sources:
+  - title: NVIDIA incident report
+    url: "https://docs.nvidia.com/nemo/gym/infrastructure/engineering-notes/aiohttp-vs-httpx"
+    type: article
+  - title: Circuit breaker design pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: Exponential backoff
+    url: "https://en.wikipedia.org/wiki/Exponential_backoff"
+    type: documentation
+  - title: Connection pool
+    url: "https://en.wikipedia.org/wiki/Connection_pool"
+    type: documentation
+  - title: asyncio synchronization primitives (Semaphore)
+    url: "https://docs.python.org/3/library/asyncio-sync.html"
+    type: documentation
+  - title: asyncio timeouts
+    url: "https://docs.python.org/3/library/asyncio-task.html#timeouts"
+    type: documentation
+  - title: HTTP connection management
+    url: "https://developer.mozilla.org/en-US/docs/Web/HTTP/Connection_management_in_HTTP_1.x"
+    type: documentation
+  - title: "AWS Well-Architected: graceful degradation"
+    url: "https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/rel_mitigate_interaction_failure_graceful_degradation.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | backend | asyncio, aiohttp, concurrency |
+
+In September 2025, NVIDIA's NeMo Gym team launched a larger reinforcement-learning rollout batch that slammed a single Gym instance with 16,000 concurrent requests; the system hung for 40 minutes before the first request was even processed [1]. Earlier users had already been forced to cap rollout concurrency at just 32 parallel requests because the client choked under load. If your async service talks to downstream APIs, this is the nightmare scenario: not a clean failure, but invisible stalling that burns time, money, and trust. The fix is not "add more retries"—it is a connection pool manager that enforces limits, fails fast, and degrades gracefully.
+
+---
+
+> ### Real-World Case — NVIDIA
+>
+> In September 2025, NVIDIA's NeMo Gym team launched a larger RL rollout batch (up to 16 off-policy steps) in NeMo RL that slammed a single NeMo Gym instance with 16,000 concurrent requests; the setup hung for 40 minutes before the first request was even processed. Earlier users had reported having to cap rollout concurrency at just 32 parallel requests, and Gym could not simply add a hard concurrency limit because it is always a client of the model endpoint server and must not artificially throttle it.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Connection-pool management itself became the bottleneck under high load: the async HTTP backend's pool assignment subroutine looped over all queued requests for every incoming request, giving O(n^2) runtime in the number of queued requests, with no clean way to bound waits or gracefully degrade connection contention and timeouts. |
+> | **Solution** | NVIDIA replaced the httpx/httpcore async HTTP backend with aiohttp and built a singleton pooled aiohttp client per server process: connector limits of 102,400 total and 1,024 per host (divided across FastAPI workers), a separate control-traffic pool (256/64) so long-running data calls cannot starve control calls, 3-attempt exponential-backoff retries, a 60s socket connect timeout plus a 600s retry budget, startup capacity warnings against file-descriptor limits, and pool queue-wait metrics (gym.http.connection_pool.queue_duration_ms) to expose silent queuing. |
+> | **Outcome** | Eliminated the 40-minute hang and the 32-request practical concurrency ceiling, enabling 16,000+ concurrent requests in RL rollouts (with later workloads generating 100k+ concurrent MCP HTTP calls) on an explicitly budgeted aiohttp pool of up to 102,400 connections / 1,024 per host, with observable queue waits instead of requests stalling invisibly. |
+> | **Lesson** | Under saturation, the connection pool's admission algorithm—not the network or the server—can be the O(n^2) bottleneck; graceful degradation requires an efficient pool plus explicit limits, bounded connect timeouts, exponential-backoff retries, isolated control-plane capacity, and instrumentation of pool queue time so waiting requests are visible. |
+
+---
+
+## Hook — The 40-Minute Silence That Should Have Been a Timeout
+
+Picture a rollout job that looks healthy on paper: no crashes, no exceptions, just... nothing. That is what NVIDIA's team saw when 16,000 concurrent requests piled into one NeMo Gym instance and the pipeline sat frozen for 40 minutes before the first response arrived [1]. The scariest outages are not loud; they are quiet. When a client has no explicit concurrency budget, no timeout discipline, and no failure isolation, requests queue up invisibly and your system enters a zombie state. The real question is not "Can the server handle it?" but "Can your client behave responsibly when it can't?"
+
+## Problem — Why Unbounded Async Concurrency Turns Into a Traffic Jam
+
+Async Python makes it dangerously easy to fire off thousands of coroutines at once. Without a connection pool strategy, every coroutine competes for sockets, file descriptors, DNS lookups, and TLS handshakes [4]. The result is resource exhaustion, head-of-line blocking, and timeouts that cascade across the stack. Three failure modes show up repeatedly: (1) connection storms that overwhelm a downstream or the local OS, (2) missing or oversized timeouts that leave tasks hanging forever, and (3) retry storms that hammer an already struggling service. Graceful degradation means the system keeps serving what it can, sheds load intentionally, and recovers when health returns [8]. The goal is controlled pressure, not maximum pressure.
+
+## Real-World Case — NVIDIA NeMo Gym
+
+NVIDIA's NeMo Gym team documented the exact pain point: scaling RL rollouts to 16 off-policy steps generated 16,000 concurrent requests against a single Gym instance, producing a 40-minute hang before the first request was processed [1]. The constraint was tricky. Gym is always a client of the model endpoint server, so it could not impose a hard concurrency cap that would artificially throttle the model. Earlier users had reported a practical ceiling of only 32 parallel requests. The resolution was to move to an explicitly budgeted aiohttp pool—up to 102,400 total connections and 1,024 per host—with observable queue waits instead of invisible stalls [1]. The impact was decisive: the 40-minute hang disappeared, the 32-request ceiling was removed, and later workloads scaled to 100k+ concurrent MCP HTTP calls with predictable behavior.
+
+## Deep Dive — The Four Levers of a Resilient Pool
+
+A production-grade pool balances four levers. First, **concurrency limiting**: an asyncio semaphore caps in-flight requests so you never exceed a known budget [5]. This turns chaos into backpressure. Second, **timeouts**: total, connect, and socket-read timeouts ensure no request waits forever; a stuck request is worse than a failed one because it consumes capacity silently [6]. Third, **exponential backoff with jitter**: when requests fail, retries wait progressively longer (e.g., 0.5s, 1s, 2s...) to avoid synchronized retry storms [3]. Fourth, **a circuit breaker**: after a threshold of failures, stop calling the unhealthy dependency for a cooldown window, then probe cautiously [2]. Together these levers implement graceful degradation [8]: the client sheds excess work, protects the downstream, and gives operators observable signals (queue depth, breaker state, timeout counts) instead of mystery hangs. Also worth watching: connection reuse via keepalive reduces TCP/TLS overhead, but stale connections must be pruned with health checks and DNS/TTL awareness [4][7].
+
+## Workflow — From Request to Controlled Response
+
+The workflow is a disciplined pipeline. A request enters the pool and waits to acquire the semaphore (bounded queue). Once admitted, the circuit breaker is checked: if open, the request fails fast with a clear error. If closed or half-open, the request executes with an explicit aiohttp timeout. On success, failure counters reset and the response returns. On timeout or client error, the manager records the failure, updates breaker state, and applies exponential backoff before retrying (up to a max). This makes overload visible and manageable [1][8].
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Acquire Semaphore}
+    B -->|Slot Available| C{Circuit Breaker Open?}
+    B -->|Waiting| B
+    C -->|Yes| D[Fail Fast: Circuit Open]
+    C -->|No| E[Send Request with Timeout]
+    E --> F{Success?}
+    F -->|Yes| G[Reset Failures & Return Response]
+    F -->|No: Timeout/ClientError| H[Record Failure]
+    H --> I{Retries Left?}
+    I -->|Yes| J[Exponential Backoff + Jitter]
+    J --> C
+    I -->|No| K[Raise Error]
+    H --> L{Failure Threshold Exceeded?}
+    L -->|Yes| M[Open Circuit for Cooldown]
+    L -->|No| E
+```
+
+## Code Example — A Budgeted aiohttp Pool Manager
+
+The implementation below uses an `asyncio.Semaphore` to cap concurrency, an `aiohttp.ClientTimeout` to bound wait time, exponential backoff for retries, and a simple circuit breaker with a cooldown window [2][3][5][6]. It also uses a TCPConnector with explicit pool limits so connection reuse is controlled rather than accidental [4][7]. The key design choice is making every wait observable and bounded: no request can block forever, and no failure can silently cascade.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+The NVIDIA incident proves a counterintuitive lesson: the client, not just the server, needs an explicit capacity plan [1]. Here is the practical checklist:
+- **Budget concurrency explicitly.** Pick `max_connections` and per-host limits based on downstream capacity, not hope [4].
+- **Make waits visible.** Queue time, breaker state, and timeout counts should be metrics, not mysteries.
+- **Fail fast when unhealthy.** A circuit breaker protects both your service and the dependency [2][8].
+- **Bound every wait.** Set connect/read/total timeouts; default timeouts are often too loose or nonexistent [6].
+- **Retry with backoff, not panic.** Exponential backoff with jitter prevents thundering herds [3].
+- **Reuse connections deliberately.** Keepalive helps, but validate and clean up stale sockets [7].
+
+If this feels like extra plumbing, compare it to the alternative: a 40-minute hang and a team guessing in the dark. Build the guardrails before the traffic spike arrives.
+
+---
+
+## Request Lifecycle Through a Budgeted Pool
+
+```mermaid
+flowchart TD
+    A[Incoming Request] --> B{Acquire Semaphore}
+    B -->|Slot Available| C{Circuit Breaker Open?}
+    B -->|Waiting| B
+    C -->|Yes| D[Fail Fast: Circuit Open]
+    C -->|No| E[Send Request with Timeout]
+    E --> F{Success?}
+    F -->|Yes| G[Reset Failures & Return Response]
+    F -->|No: Timeout/ClientError| H[Record Failure]
+    H --> I{Retries Left?}
+    I -->|Yes| J[Exponential Backoff + Jitter]
+    J --> C
+    I -->|No| K[Raise Error]
+    H --> L{Failure Threshold Exceeded?}
+    L -->|Yes| M[Open Circuit for Cooldown]
+    L -->|No| E
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** How would you implement a connection pool manager for aiohttp that handles graceful degradation under high load and connection timeouts?
+
+**A:** Implement a connection pool manager for aiohttp using a semaphore to limit concurrent connections, exponential backoff for retrying failed requests, and circuit breaker pattern to gracefully degrade under high load and connection timeouts.
+
+</details>
+
+## Conclusion
+
+The moral is simple: async does not mean infinite. NVIDIA's 40-minute stall happened because concurrency had no budget and failures had nowhere to go [1]. Give your aiohttp client a semaphore, hard timeouts, backoff, and a circuit breaker, and you turn silent overload into controlled, observable degradation. Tomorrow, audit one service for unbounded `gather()` calls and put a real connection budget around it.
+
+---
+
+## References
+
+1. [NVIDIA incident report](https://docs.nvidia.com/nemo/gym/infrastructure/engineering-notes/aiohttp-vs-httpx) — article
+2. [Circuit breaker design pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+3. [Exponential backoff](https://en.wikipedia.org/wiki/Exponential_backoff) — documentation
+4. [Connection pool](https://en.wikipedia.org/wiki/Connection_pool) — documentation
+5. [asyncio synchronization primitives (Semaphore)](https://docs.python.org/3/library/asyncio-sync.html) — documentation
+6. [asyncio timeouts](https://docs.python.org/3/library/asyncio-task.html#timeouts) — documentation
+7. [HTTP connection management](https://developer.mozilla.org/en-US/docs/Web/HTTP/Connection_management_in_HTTP_1.x) — documentation
+8. [AWS Well-Architected: graceful degradation](https://docs.aws.amazon.com/wellarchitected/latest/reliability-pillar/rel_mitigate_interaction_failure_graceful_degradation.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

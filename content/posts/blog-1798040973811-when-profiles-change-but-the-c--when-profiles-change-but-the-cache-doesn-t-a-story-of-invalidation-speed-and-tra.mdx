@@ -1,0 +1,168 @@
+---
+id: blog-1798040973811-when-profiles-change-but-the-c
+title: "When Profiles Change but the Cache Doesn't: A Story of Invalidation, Speed, and Trade-offs"
+slug: when-profiles-change-but-the-cache-doesn-t-a-story-of-invalidation-speed-and-tra
+date: "2026-12-23"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Learn cache invalidation for profile services with Netflix's EVCache lesson, Redis vs Memcached trade-offs, and a practical write-through workflow."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/active-active-for-multi-regional-resiliency-c47719f6685b"
+    type: article
+  - title: Cache invalidation
+    url: "https://en.wikipedia.org/wiki/Cache_invalidation"
+    type: documentation
+  - title: Memcached
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: Caching strategies for ElastiCache
+    url: "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html"
+    type: documentation
+  - title: Redis Pub/Sub
+    url: "https://redis.io/docs/latest/develop/pubsub/"
+    type: documentation
+  - title: Redis persistence
+    url: "https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/"
+    type: documentation
+  - title: Redis GitHub repository
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: Memcached GitHub repository
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: HTTP Caching (RFC 7234)
+    url: "https://datatracker.ietf.org/doc/html/rfc7234"
+    type: paper
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+Picture this: a subscriber updates their profile picture in Tokyo, then refreshes the app in Virginia a second later. At Netflix, that tiny expectation became a massive engineering challenge. Netflix stores personalized member data in EVCache, a globally distributed Memcached-based cache serving billions of requests daily, and in an active-active multi-region setup, profile updates in one region had to propagate quickly without forcing every request into slow cross-region database reads [1]. That is the real-world tension behind cache invalidation: speed is easy until data changes.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix stores personalized member data (like viewing state and subscriber/profile-related information) in EVCache, a globally distributed Memcached-based cache serving billions of requests daily. In an active-active multi-region setup, a profile or preference update in one AWS region had to be reflected quickly in others without relying on slow cross-region database reads on every request.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How to invalidate or refresh cached user data across distributed cache nodes/regions after writes while keeping reads low-latency and avoiding stale personalized data. |
+> | **Solution** | Netflix used a write-then-invalidate approach: applications write to the source-of-truth store and update/invalidate local EVCache entries, and the EVCache client sends remote invalidation messages (via SQS) to other regions so stale entries are dropped and refilled on next read from Cassandra. For broader global consistency needs, EVCache also uses client-initiated replication events (Kafka + reader/writer services) to propagate updates. Netflix chose Memcached/EVCache for simple, fast key-value caching at massive scale, adding custom tooling for replication/invalidation instead of relying on built-in Redis pub/sub/persistence features. |
+> | **Outcome** | EVCache scaled to 30M+ requests/sec at peak (nearly 2T requests/day globally in 2016) and later to ~400M ops/sec, 30M replication events/sec, ~2T cached items, and 14.3 PB across ~22,000 instances in 4 regions. Remote invalidation kept multi-region caches consistent enough for active-active traffic with millisecond read latency. |
+> | **Lesson** | For profile caches, delete-on-write plus cache-aside refill is practical; the harder part is distributed invalidation. Memcached can be extremely efficient at scale, but you must build coordination for cross-node/region invalidation, whereas Redis offers richer primitives (e.g., pub/sub, data structures, persistence) at different operational trade-offs. |
+
+---
+
+## Hook — When Fast Data Turns Stale
+
+Caching feels like a free win until the first "Why is my old name still showing?" ticket lands. A user profile service is the perfect example: profiles are read constantly, changed occasionally, and noticed immediately when wrong. Therefore, the goal is not just to make reads fast; it is to make updates trustworthy. Netflix's EVCache story shows the stakes at global scale, where millisecond reads and cross-region consistency had to coexist [1]. If a cache can serve millions of requests per second but returns yesterday's profile, it is not a performance feature—it is a bug with great latency.
+
+## Problem — The Profile Update That Wouldn't Stick
+
+Here is the core pain point: a profile update writes to the database, but the cache still holds the old value. The next read hits the cache and happily returns stale data. This is the classic cache invalidation problem, famously tricky because data changes over time while copies live in multiple places [2]. However, the challenge is bigger than one server. In distributed systems, multiple app nodes, cache nodes, and even regions may hold copies. Consequently, teams must answer hard questions: Should the cache be updated or deleted on write? How long should entries live? What happens when a cache node misses an invalidation message? For a beginner-friendly mental model, think of the cache as a sticky note on a monitor: useful, fast, and dangerously easy to forget to replace.
+
+## Real-World Case — Netflix and EVCache at Global Scale
+
+Building on that problem, Netflix offers a documented blueprint. Netflix built EVCache on top of Memcached to store personalized member data and serve massive traffic with low latency [1][3]. In an active-active multi-region architecture, a profile or preference change in one AWS region needed to be reflected in others without making every request pay for cross-region database reads [1]. The impact was enormous: EVCache scaled to 30M+ requests/sec at peak (nearly 2T requests/day globally in 2016) and later to roughly 400M ops/sec, 30M replication events/sec, about 2T cached items, and 14.3 PB across ~22,000 instances in 4 regions [1]. The lesson is not "use Netflix's exact stack." The lesson is that invalidation strategy is a product requirement when users expect instant, consistent profile changes.
+
+## Deep Dive — Write-Through, TTLs, and the Redis vs. Memcached Choice
+
+This leads to the practical strategy: use write-through caching with a TTL safety net. On a profile update, write the new profile to the database and then invalidate or overwrite the cache key so the next read cannot see stale data. A TTL (for example, 5–30 minutes for profiles) limits damage if an invalidation is missed [4]. Write-through keeps cache and database aligned on writes, while cache-aside (lazy loading) is often used for reads: miss -> fetch from DB -> populate cache [4].
+
+Now the trade-off: Redis vs. Memcached. Redis supports Pub/Sub, which can help broadcast invalidation events across services or nodes, and it offers persistence and richer data structures [5][6]. Memcached is simpler and fast for straightforward key-value caching, but it does not provide built-in persistence or native pub/sub; distributed invalidation usually requires application-level coordination [3]. Moreover, Memcached's simplicity can mean lower operational overhead for pure caching, while Redis shines when invalidation patterns get complex. The right choice depends on what hurts more: coordination complexity or missing features. For many profile services, Redis is attractive when teams need event-driven invalidation; Memcached is attractive when the workload is simple and scale-out caching is the main goal [3][7].
+
+## Workflow — A Safe Update Path for Profile Caches
+
+So how does this look in practice? The workflow below keeps the happy path fast and the failure modes manageable. Specifically, it treats the database as the source of truth and the cache as an accelerant, not an authority [2][4].
+
+1. Read path (cache-aside): the app checks `profile:{user_id}`. On a hit, it returns immediately. On a miss, it reads the database, stores the profile with a TTL, and returns it.
+2. Write path (write-through): the app validates input, writes the updated profile to the database, then deletes or overwrites the cache key.
+3. Distributed invalidation: if multiple app instances or regions exist, publish an invalidation event (Redis Pub/Sub or an app-level bus) so other nodes drop their local/stale entries [5].
+4. Safety nets: keep a TTL, monitor cache hit rate, and log invalidation failures.
+
+```mermaid
+flowchart TD
+    A[Client reads profile] --> B{Cache hit?}
+    B -- Yes --> C[Return cached profile]
+    B -- No --> D[Read profile from DB]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write new profile to DB]
+    G --> H[Delete or overwrite cache key]
+    H --> I{Distributed deployment?}
+    I -- Yes --> J[Publish invalidation event]
+    J --> K[Other nodes/regions drop key]
+    I -- No --> L[Next read repopulates cache]
+    K --> L
+```
+
+Notice the key design choice: deleting the key is often safer than updating it in place, because it avoids writing a partially wrong value under race conditions. The next read repopulates fresh data from the database.
+
+## Code Example — Write-Through Invalidation in Practice
+
+The following example shows a small Python-style service for profile reads and updates. It uses a write-through update: write the database first, then delete the cache key. It also sets a TTL when populating the cache so stale data cannot live forever [4][8]. In a multi-node setup, the `publish_invalidation` call can trigger Redis Pub/Sub or another messaging layer so other instances drop the same key [5].
+
+## Lessons Learned — What to Do Tomorrow
+
+Bringing it back to Netflix's Tokyo-to-Virginia moment: the hard part was never caching profiles; it was changing them safely at speed [1]. The practical takeaway is simple. First, make the database the source of truth and treat cache as disposable. Second, use write-through updates with key deletion and a TTL to bound staleness [2][4]. Third, pick the tool that matches the coordination problem: Redis when event-driven invalidation and richer features help, Memcached when simple, fast key-value caching is enough [3][5][6].
+
+If this feels overwhelming, you are not alone. Start small: add cache-aside reads, invalidate on write, measure hit rate, and test the "update then immediate read" path. The next time someone says, "It's just a cache," you'll know the real question: what happens when the truth changes?
+
+---
+
+## Profile Cache Read/Write Flow
+
+```mermaid
+flowchart TD
+    A[Client reads profile] --> B{Cache hit?}
+    B -- Yes --> C[Return cached profile]
+    B -- No --> D[Read profile from DB]
+    D --> E[Store in cache with TTL]
+    E --> C
+    F[Client updates profile] --> G[Write new profile to DB]
+    G --> H[Delete or overwrite cache key]
+    H --> I{Distributed deployment?}
+    I -- Yes --> J[Publish invalidation event]
+    J --> K[Other nodes/regions drop key]
+    I -- No --> L[Next read repopulates cache]
+    K --> L
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+Cache invalidation is less about clever code and more about choosing where truth lives. Keep the database authoritative, make updates invalidate stale copies, and use TTLs as guardrails. Whether the stack is Redis or Memcached, the winning move is the same: design for the moment after the profile changes.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/active-active-for-multi-regional-resiliency-c47719f6685b) — article
+2. [Cache invalidation](https://en.wikipedia.org/wiki/Cache_invalidation) — documentation
+3. [Memcached](https://en.wikipedia.org/wiki/Memcached) — documentation
+4. [Caching strategies for ElastiCache](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html) — documentation
+5. [Redis Pub/Sub](https://redis.io/docs/latest/develop/pubsub/) — documentation
+6. [Redis persistence](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/) — documentation
+7. [Redis GitHub repository](https://github.com/redis/redis) — documentation
+8. [Memcached GitHub repository](https://github.com/memcached/memcached) — documentation
+9. [HTTP Caching (RFC 7234)](https://datatracker.ietf.org/doc/html/rfc7234) — paper
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

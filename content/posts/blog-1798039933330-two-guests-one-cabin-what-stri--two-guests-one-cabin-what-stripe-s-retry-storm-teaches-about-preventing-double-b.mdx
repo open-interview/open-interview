@@ -1,0 +1,308 @@
+---
+id: blog-1798039933330-two-guests-one-cabin-what-stri
+title: "Two Guests, One Cabin: What Stripe's Retry Storm Teaches About Preventing Double Bookings"
+slug: two-guests-one-cabin-what-stripe-s-retry-storm-teaches-about-preventing-double-b
+date: "2026-12-23"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Two guests, one cabin: how Stripe-style idempotency keys, SERIALIZABLE isolation, and row-level locks stop double bookings without sacrificing high availability."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Stripe incident report
+    url: "https://stripe.com/blog/idempotency"
+    type: article
+  - title: Isolation (database systems) - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: Multiversion concurrency control - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Optimistic concurrency control - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: Idempotent - MDN Web Docs Glossary
+    url: "https://developer.mozilla.org/en-US/docs/Glossary/Idempotent"
+    type: documentation
+  - title: "RFC 9110: HTTP Semantics"
+    url: "https://datatracker.ietf.org/doc/html/rfc9110"
+    type: documentation
+  - title: Two-phase locking - Wikipedia
+    url: "https://en.wikipedia.org/wiki/Two-phase_locking"
+    type: documentation
+  - title: Amazon RDS for PostgreSQL - AWS Documentation
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html"
+    type: documentation
+  - title: "postgres/postgres: PostgreSQL Database Management System"
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: "psycopg/psycopg2: Python PostgreSQL adapter"
+    url: "https://github.com/psycopg/psycopg2"
+    type: documentation
+  - title: Understanding Relational Databases - DigitalOcean
+    url: "https://www.digitalocean.com/community/tutorials/understanding-relational-databases"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+Stripe ran into a deceptively simple problem as its payments API scaled to millions of requests: unreliable networks made clients retry after timeouts and dropped connections, so the same payment-like operation could quietly execute twice [1]. Merchants saw duplicate charges, and 'just retry it' — the most natural instinct in a distributed system — became the very thing causing the damage [1]. That same retry storm is what turns a routine reservation into a double booking when two guests click Reserve on the same cabin at the same instant. The fix Stripe popularized, idempotency keys, is only half the answer; the other half lives in how your database arbitrates concurrent writes [5].
+
+---
+
+> ### Real-World Case — Stripe
+>
+> Stripe's payments API had to handle unreliable networks where clients retry requests (timeouts, dropped connections), creating a race condition where the same payment or booking-like operation could be processed twice. As Stripe scaled to millions of API requests, duplicate operations became a real production risk for merchants and platforms.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Prevent double-processing of the same operation under concurrent/retried requests while keeping the API highly available and low-latency. |
+> | **Solution** | Stripe implemented idempotency keys: clients send a unique key per logical operation, and the server stores the key with the operation result in a database-backed record. Concurrent requests with the same key are coordinated so only one executes; others return the original result. This uses atomic database constraints/transactions to ensure a single canonical outcome per key, complementing isolation/locking strategies used for inventory-style booking systems. |
+> | **Outcome** | Eliminated duplicate charges caused by retries and made API operations safely retryable at scale; idempotency keys became a standard reliability pattern adopted across Stripe's API and widely emulated by the industry. |
+> | **Lesson** | For double-booking/double-charge class problems, correctness comes from a single atomic source of truth (DB constraint/transaction) plus an application-level idempotency contract; retries must be safe by design, not just handled at the transport layer. |
+
+---
+
+## Hook — The Deploy Looked Fine. Then Two Guests Got the Same Cabin
+
+Green checks, clean dashboards, p99 latency sitting comfortably at 40ms. Then a guest in Lisbon and a guest in Oslo both received a confirmation for the same lakeside cabin, the same three nights, and two separate charges on two separate cards — except only one cabin exists. Staring at a 500 error at 2am is a rite of passage, but this failure is worse: every service reported success, so nothing even triggered an alert until the support tickets arrived.
+
+Here is the real stakes: an overbooked night is not just a refund. It is a rebooking voucher, a frantic concierge call, a chargeback, and a one-star review that costs far more than the $240 booking. Sound familiar? Many developers discover the hard way that 'availability looked fine' and 'availability is reserved' are two completely different statements. To see why two clean transactions can both win, you first need to understand the tiny gap where the bug hides.
+
+## Problem — Two Readers, One Writer, and a Very Expensive Lie
+
+The classic double-booking bug is a check-then-act race. Request A reads 'dates free,' Request B reads 'dates free,' and both proceed to insert a booking. Relational databases guarantee ACID transactions [11], but only if the read and the write are inside the same properly isolated transaction — a read from a cache or a lagging read replica is a snapshot of the past, not a reservation.
+
+� Insight: Under MVCC, each transaction reads a consistent snapshot of the database without blocking writers [3]. That is wonderful for reporting and terrible for allocating scarce inventory, because a snapshot tells you what was true, never what will be true.
+
+The numbers get brutal fast. At 200 booking attempts per second on a hot listing, a mere 15ms window between the availability check and the insert practically guarantees collisions. Add read replicas with 50–200ms replication lag and the check becomes confidently, expensively stale. If the system accepts money or allocates finite inventory, this is your problem.
+
+Here is what you need to know:
+
+- Optimistic checks are great for browsing pages, never for the final commit.
+- READ COMMITTED allows non-repeatable reads between statements, so two sequential checks can disagree [2].
+- Even a correct check is useless if a client retries an ambiguous timeout and replays the whole operation.
+
+| Availability check | Speed | Correctness at commit | Best used for |
+| --- | --- | --- | --- |
+| Cached calendar | ~1ms | None (stale) | Search results, date-picker UI |
+| Read replica | ~5ms | None (replication lag) | Detail pages, pricing previews |
+| Primary + row lock | ~10–40ms | Strong | Final reservation and payment |
+
+So the read has to move to the primary. But locking the wrong thing, or locking with the wrong isolation level, creates a different kind of outage — one that only shows up when traffic spikes.
+
+## Real-World Case — Stripe
+
+Stripe's payments API had to operate over networks that drop packets, time out mid-flight, and leave clients guessing whether a charge went through. When a client retried, the API had no way to distinguish a brand-new payment from a replay of the previous one, so duplicate operations became a genuine production risk as volume climbed into millions of API requests [1].
+
+Stripe's fix was deceptively small: require an Idempotency-Key header on write operations, persist the result of the first execution, and return that exact stored response for any retry carrying the same key [1]. This makes retries safe by construction — an idea that aligns with HTTP's definition of idempotent methods [6] and has since become standard vocabulary for developers [5]. The impact was eliminating duplicate charges caused by retries and making API operations safely retryable at scale; idempotency keys became a reliability pattern adopted across Stripe's API and widely emulated across the industry [1].
+
+⚠ Watch Out: Do the arithmetic before dismissing this. At 1,000 requests per second, even a 0.1% duplicate-retry rate is roughly one duplicate operation per second, or about 86,400 per day. At low traffic it looks like a rounding error; at scale it is a support department.
+
+🔥 Hot Take: Idempotency keys stop the *same* request from executing twice, but they do nothing to stop two *different* requests from claiming the same inventory. Guests A and B send different keys for the same cabin. That gap is exactly where the double booking lives, and it demands a database-level answer.
+
+## Deep Dive — Locks, Snapshots, and the Serializability Trap
+
+Building on Stripe's lesson that retries are inevitable, the database layer needs a way to make concurrent bookings behave as if they happened one at a time. SERIALIZABLE is the strictest isolation level, guaranteeing that concurrent transactions produce results equivalent to some serial order [2]. PostgreSQL implements this through Serializable Snapshot Isolation, detecting dangerous read-write cycles and aborting one participant with SQLSTATE 40001 [9].
+
+A more surgical option is pessimistic locking: SELECT ... FOR UPDATE on the specific availability rows for the requested nights [8]. Those row locks follow two-phase locking discipline, held until commit or rollback [7], so the second guest blocks until the first transaction decides. Layer an optimistic version column on top and a stale writer fails fast instead of silently overwriting a reservation [4].
+
+| Strategy | How it stops collisions | Under hot-property contention | When would you actually use this? |
+| --- | --- | --- | --- |
+| SERIALIZABLE + retries | Aborts conflicting cycles automatically [2] | High 40001 abort rate, retry storms | Complex multi-table workflows with invariants |
+| SELECT FOR UPDATE | Serializes access to exact date rows [8] | Predictable lock waits, bounded by timeout | Inventory, calendars, seat maps |
+| Optimistic version check | Rejects stale writes at update time [4] | Cheap reads, frequent conflicts under load | Low-contention records, mostly-read data |
+
+💡 Insight: Lock granularity is the whole game. Lock the three nights being requested, not the entire 365-row property calendar. A naive table-wide lock turns a 10ms checkout into a contention magnet that queues every other guest behind one weekend reservation.
+
+Many developers think cranking everything to SERIALIZABLE is a free correctness button. It is not. On a listing with 500 people refreshing the same dates, aborted transactions retry, retries create more contention, and a booking service can melt down at 2x its normal load without a single bug in the application logic. Target p99 lock waits under 50ms and treat a retry rate above 2% of booking attempts as a design failure, not a tuning detail.
+
+🎯 Key Point: Correctness at commit is non-negotiable, but *where* you take the lock determines whether correctness costs 10ms or 10 seconds. The next step is ordering those locks so two overlapping bookings cannot deadlock each other.
+
+## Workflow — From Availability Check to Confirmed Reservation
+
+Consequently, the solution is a pipeline where every stage has one job: the cache and replicas answer 'probably free,' and the primary answers 'definitely yours.' The sequence diagram 'Booking Race and Lock Resolution' below traces two guests colliding on the same dates and shows how the lock, the idempotency lookup, and the retry interact.
+
+Here is the step-by-step breakdown:
+
+1. Require an Idempotency-Key on the booking endpoint and check for a previously stored result before touching inventory [1].
+2. Perform a cheap availability read from cache or a replica to give the guest instant feedback — explicitly non-authoritative.
+3. Open a SERIALIZABLE transaction on the primary and lock only the requested calendar rows with SELECT ... FOR UPDATE, ordered by date [8].
+4. Validate the version column on every locked row [4]. If any night is taken, return 409 Conflict with alternative dates instead of waiting.
+5. Insert the booking, increment the row versions, and record the idempotency key inside the *same* transaction so a crash cannot leave a half-commit.
+6. Commit, then invalidate the cached date range. Post-commit invalidation avoids telling the cache about a booking that later rolled back.
+7. On SQLSTATE 40001 or a deadlock, retry up to four times with exponential backoff plus jitter; circuit-break properties whose contention stays hot [9].
+
+🎯 Key Point: Always ORDER BY date in the locking query. Two guests booking overlapping shifted ranges would otherwise lock rows in opposite orders, and PostgreSQL would happily hand you a deadlock instead of a booking. After debugging this pattern many times, deterministic lock ordering is the boring detail that saves the most sleep.
+
+With the flow mapped out, the remaining question is what this actually looks like in code that survives production traffic.
+
+## Code Example — A Retry-Safe Booking Transaction in Python
+
+The example below implements the core of the workflow using psycopg2's transaction context manager [10]. It combines an idempotency replay guard, a SERIALIZABLE transaction, ordered row locks, an optimistic version check, and jittered backoff — the exact pieces that turn 'please retry' into a safe instruction.
+
+```python
+import random
+import time
+
+import psycopg2
+from psycopg2.errors import DeadlockDetected, SerializationFailure
+
+MAX_RETRIES = 4
+BASE_BACKOFF_S = 0.05
+
+class BookingConflict(Exception):
+    pass
+
+class BookingUnavailable(Exception):
+    pass
+
+def book_property(conn, property_id, guest_id, check_in, check_out, idempotency_key):
+    """Atomically reserve a date range without double-booking."""
+    for attempt in range(MAX_RETRIES):
+        try:
+            # psycopg2 commits on clean exit and rolls back on any exception [10]
+            with conn:
+                with conn.cursor() as cur:
+                    # First statement in the transaction sets the isolation level
+                    cur.execute("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE")
+
+                    # Stripe-style replay guard: a retry returns the original booking
+                    cur.execute(
+                        "SELECT booking_id FROM booking_requests WHERE idempotency_key = %s",
+                        (idempotency_key,),
+                    )
+                    existing = cur.fetchone()
+                    if existing:
+                        return existing[0]
+
+                    # Lock only the requested nights, in deterministic order to avoid deadlocks
+                    cur.execute(
+                        """SELECT date, version FROM availability_calendar
+                           WHERE property_id = %s AND date >= %s AND date < %s
+                           ORDER BY date FOR UPDATE""",
+                        (property_id, check_in, check_out),
+                    )
+                    rows = cur.fetchall()
+                    if len(rows) != (check_out - check_in).days:
+                        raise BookingUnavailable("Requested range is not bookable")
+
+                    # Optimistic check rejects a stale snapshot before writing anything
+                    if any(version != 0 for _, version in rows):
+                        raise BookingConflict("Dates were reserved concurrently")
+
+                    cur.execute(
+                        """INSERT INTO bookings
+                           (property_id, guest_id, check_in, check_out, idempotency_key)
+                           VALUES (%s, %s, %s, %s, %s) RETURNING booking_id""",
+                        (property_id, guest_id, check_in, check_out, idempotency_key),
+                    )
+                    booking_id = cur.fetchone()[0]
+
+                    # Bump versions so any overlapping transaction sees the reservation
+                    cur.execute(
+                        """UPDATE availability_calendar
+                           SET version = version + 1, booking_id = %s
+                           WHERE property_id = %s AND date >= %s AND date < %s""",
+                        (booking_id, property_id, check_in, check_out),
+                    )
+                    cur.execute(
+                        "INSERT INTO booking_requests (idempotency_key, booking_id) VALUES (%s, %s)",
+                        (idempotency_key, booking_id),
+                    )
+                    return booking_id
+        except (SerializationFailure, DeadlockDetected):
+            # 40001 / 40P01 are retryable; jitter prevents synchronized retry storms
+            if attempt == MAX_RETRIES - 1:
+                raise BookingConflict("High contention, please retry later")
+            sleep_s = BASE_BACKOFF_S * (2 ** attempt) + random.uniform(0, 0.02)
+            time.sleep(sleep_s)
+
+    raise BookingConflict("Exhausted retries")
+```
+
+Walking through it: `SET TRANSACTION ISOLATION LEVEL SERIALIZABLE` runs first so PostgreSQL's SSI protections apply to the whole transaction [9]. The `booking_requests` lookup is deliberately *inside* the transaction, which means a retried request either sees the committed row and returns the original `booking_id`, or races safely and the unique constraint on `idempotency_key` settles it. `ORDER BY date FOR UPDATE` locks only the nights in question in a consistent order [8], and the `version != 0` check catches a stale snapshot cheaply before any insert. Finally, writing the booking, bumping versions, and storing the idempotency key under one commit makes the operation atomic — and only `SerializationFailure` and `DeadlockDetected` are retried, so a genuine 'dates taken' failure returns immediately instead of burning four attempts.
+
+## Lessons Learned — The One Pattern to Steal Tomorrow
+
+The journey started with Stripe's unreliable networks and a duplicate-charge problem that looked like a client bug but was really a missing guarantee at the API boundary [1]. It ended with row locks, version columns, and jittered retries — because idempotency alone decides *whether* an operation runs, while isolation decides *what happens* when two operations want the same row.
+
+Battle scars worth avoiding:
+
+- Treating cache or replica reads as authoritative: fine for browsing, catastrophic at commit.
+- Locking the whole property calendar instead of the requested date range: correctness with a 20x latency penalty.
+- Retrying every exception with the same fixed delay: synchronized retry storms make hot listings worse.
+- Invalidating the cache before commit: rolled-back bookings leave ghost 'unavailable' dates.
+- Adding idempotency keys to bookings but forgetting them on the payment call: the cabin is saved, the card is charged twice.
+
+So what should change tomorrow? Put an Idempotency-Key on every mutating endpoint, move the final availability decision onto the primary with ordered row locks, add bounded exponential backoff with jitter, and instrument lock wait time plus the 40001 rate as first-class alerts. If this feels overwhelming, start with the idempotency table — it is one migration and it pays off before any concurrency tuning.
+
+Leave your team with one sentence: **a read tells you what was true; a lock decides what will be true.** Stripe learned that retries are a feature of real networks, not an edge case [1]. Treat them that way, and two guests will never again wake up to the same cabin.
+
+---
+
+## Booking Race and Lock Resolution
+
+```mermaid
+sequenceDiagram
+    participant A as Guest A
+    participant B as Guest B
+    participant API1 as API Node 1
+    participant API2 as API Node 2
+    participant PG as PostgreSQL Primary
+    participant C as Cache / Read Replica
+    A->>API1: POST /bookings (Idempotency-Key: kA)
+    B->>API2: POST /bookings (Idempotency-Key: kB)
+    API1->>C: Optimistic availability check
+    API2->>C: Optimistic availability check
+    C-->>API1: Looks free
+    C-->>API2: Looks free
+    API1->>PG: BEGIN SERIALIZABLE + SELECT FOR UPDATE ORDER BY date
+    API2->>PG: BEGIN SERIALIZABLE + SELECT FOR UPDATE ORDER BY date
+    PG-->>API1: Row lock granted
+    PG-->>API2: Blocked, then 40001 serialization failure
+    API1->>PG: INSERT booking, version + 1, store idempotency key, COMMIT
+    PG-->>API1: Committed
+    API1->>C: Invalidate date range
+    API2->>PG: Retry with jittered backoff, re-read
+    PG-->>API2: Dates taken
+    API2-->>B: 409 Conflict + alternative dates
+    API1-->>A: 201 Created + receipt
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Stripe's battle with dropped connections taught the industry that retries are guaranteed, not exceptional [1]. Pairing idempotency keys with SERIALIZABLE transactions, ordered row locks, and jittered backoff turns that reality from a source of duplicate charges into a correctness guarantee. Tomorrow, move your final availability check onto the primary, add an idempotency key to every mutating endpoint, and instrument lock contention before your busiest listing teaches you the hard way. Remember the one line worth sharing at standup: a read tells you what was true; a lock decides what will be true.
+
+---
+
+## References
+
+1. [Stripe incident report](https://stripe.com/blog/idempotency) — article
+2. [Isolation (database systems) - Wikipedia](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+3. [Multiversion concurrency control - Wikipedia](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+4. [Optimistic concurrency control - Wikipedia](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+5. [Idempotent - MDN Web Docs Glossary](https://developer.mozilla.org/en-US/docs/Glossary/Idempotent) — documentation
+6. [RFC 9110: HTTP Semantics](https://datatracker.ietf.org/doc/html/rfc9110) — documentation
+7. [Two-phase locking - Wikipedia](https://en.wikipedia.org/wiki/Two-phase_locking) — documentation
+8. [Amazon RDS for PostgreSQL - AWS Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/CHAP_PostgreSQL.html) — documentation
+9. [postgres/postgres: PostgreSQL Database Management System](https://github.com/postgres/postgres) — documentation
+10. [psycopg/psycopg2: Python PostgreSQL adapter](https://github.com/psycopg/psycopg2) — documentation
+11. [Understanding Relational Databases - DigitalOcean](https://www.digitalocean.com/community/tutorials/understanding-relational-databases) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
