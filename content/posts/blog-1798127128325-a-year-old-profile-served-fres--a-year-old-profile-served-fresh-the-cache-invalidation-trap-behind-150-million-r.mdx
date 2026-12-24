@@ -1,0 +1,221 @@
+---
+id: blog-1798127128325-a-year-old-profile-served-fres
+title: "A Year-Old Profile Served Fresh: The Cache Invalidation Trap Behind 150 Million Reads a Second"
+slug: a-year-old-profile-served-fresh-the-cache-invalidation-trap-behind-150-million-r
+date: "2026-12-24"
+author: "Satishkumar Dhule"
+channel: backend
+category: backend
+difficulty: beginner
+tags: ["redis", "memcached", "cache-invalidation"]
+description: "Uber serves 150M+ cached reads per second with 99.9% hit rates. Learn cache invalidation, TTL trade-offs, and Redis vs Memcached before stale data bites."
+question: "You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?"
+sources:
+  - title: Uber incident report
+    url: "https://www.uber.com/us/en/blog/how-uber-serves-over-150-million-reads/"
+    type: article
+  - title: Cache (computing) — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_(computing)"
+    type: documentation
+  - title: "RFC 9111: HTTP Caching"
+    url: "https://datatracker.ietf.org/doc/html/rfc9111"
+    type: documentation
+  - title: Redis — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Memcached — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Memcached"
+    type: documentation
+  - title: redis/redis — GitHub
+    url: "https://github.com/redis/redis"
+    type: documentation
+  - title: memcached/memcached — GitHub
+    url: "https://github.com/memcached/memcached"
+    type: documentation
+  - title: How To Install and Secure Redis on Ubuntu 22.04 — DigitalOcean
+    url: "https://www.digitalocean.com/community/tutorials/how-to-install-and-secure-redis-on-ubuntu-22-04"
+    type: blog
+  - title: Amazon ElastiCache Developer Guide — AWS Docs
+    url: "https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/WhatIs.html"
+    type: documentation
+  - title: Change data capture — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Change_data_capture"
+    type: documentation
+  - title: random — Python 3 Documentation
+    url: "https://docs.python.org/3/library/random.html"
+    type: documentation
+  - title: Cache coherence — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Cache_coherence"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | backend | redis, memcached, cache-invalidation |
+
+A user deletes a profile photo, refreshes the page, and stares at the picture from twelve months ago. That is not a horror story — it is the exact failure mode Uber engineers had to design around in CacheFront, the Redis-backed cache serving cached MySQL rows at over 150 million reads per second at peak [1]. Longer TTLs looked wonderful for hit rates, but every extra minute of cache life widened the window in which one missed invalidation could serve ancient data [1]. That tension reshaped one of the busiest caching systems on the internet, and it is the same tension waiting inside your own user profile service.
+
+---
+
+> ### Real-World Case — Uber
+>
+> Uber's Docstore CacheFront served cached MySQL rows from Redis, initially relying on 5-minute TTLs plus its Flux CDC service tailing MySQL binlogs to asynchronously invalidate keys. As traffic scaled, teams wanted longer TTLs for hit rate, but longer TTLs meant stale values lingered whenever an invalidation lagged or failed — worse, a failed invalidation of a row last written a year ago could serve a year-old value for the entire TTL, so staleness magnitude was theoretically unbounded. Conditional UPDATE/DELETE queries also meant the write path couldn't know which rows to invalidate.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Achieve read-your-own-writes and low staleness without forcing short TTLs that destroy cache hit rates, while identifying exactly which cached rows changed for arbitrary conditional writes. |
+> | **Solution** | Uber made deletes soft (tombstones) and assigned strictly monotonic microsecond commit timestamps, so the storage engine could return the exact affected row keys plus commit timestamp for every transaction. The query engine now intercepts writes and, instead of deleting Redis keys, overwrites them with timestamped invalidation markers — synchronously for read-own-writes flows, asynchronously otherwise — while Redis Lua scripts deduplicate fills against Flux's binlog-driven cache populations using the database-generated timestamps. A 'Cache Inspector' CDC tailer delayed by one minute continuously compared binlog values to cached values to measure staleness per table. |
+> | **Outcome** | CacheFront serves over 150 million rows per second at peak; measured negligible staleness let one table's TTL rise from the 5-minute default to 24 hours with a cache hit rate above 99.9%, and Uber retired its manual explicit-invalidation API. |
+> | **Lesson** | TTL bounds how long a stale value persists, not how stale it can be — reliable, timestamp-ordered invalidation (write-path markers plus CDC, not pub/sub or blind key deletes) is what lets you lengthen TTL and win both consistency and hit rate; Redis's Lua scripts and data structures made this coordination feasible at scale where Memcached would require client-side machinery. |
+
+---
+
+## Hook — The Deploy Looked Fine. Then the Dead Photo Came Back
+
+The deploy looked clean. Latency was flat, dashboards were green, and the profile service was happily answering from Redis. Then a support ticket arrived: a user had updated their profile, and the old avatar kept showing up long after the database row had changed.
+
+Many developers discover caching the easy way and invalidation the hard way. Writing to Redis feels like a win — your database breathes easier, p99 latency drops, and everyone high-fives. Then reality shows up with a conditional UPDATE that touches rows nobody counted, a node that missed an invalidation message, and a TTL quietly deciding how long your service is allowed to lie.
+
+Here is the uncomfortable part: a stale cache is not a bug you can always see coming. It is a silent disagreement between what your database knows and what your users believe. Sound familiar?
+
+## Problem — Two Hard Words and an Unbounded Staleness Window
+
+However, the resurrected avatar is only the symptom. The real problem is that caching creates a second copy of truth, and keeping copies in agreement is one of the classic hard problems in distributed systems — formally studied as cache coherence [12]. Every cache-aside read, every write, and every TTL is a bet on how long disagreement is tolerable.
+
+Specifically, a profile service has three headaches at once. First, reads massively outnumber writes, so skipping the cache is not an option once traffic grows. Second, a conditional UPDATE or DELETE — the kind that changes rows matching a predicate rather than a known primary key — leaves the write path unsure which keys even need invalidation. Third, with several application servers and shared cache nodes, an invalidation issued on one machine must reach every other machine that might hold a copy.
+
+⚠️ Watch Out: the scary number is not the TTL itself, it is the age of the underlying row. A failed invalidation on a row last written a year ago can serve a year-old value for the entire TTL, which means staleness magnitude is theoretically unbounded [1]. Freshness rules like RFC 9111's heuristics for HTTP caches make the same trade-off explicit: expiration is a bound on time, never on how wrong the data can be [3].
+
+So the question stops being 'how do we delete a key?' and becomes 'how do we bound how wrong we are allowed to be?'
+
+## Real-World Case — Uber
+
+This is precisely the trap Uber walked into at scale. CacheFront cached MySQL rows in Redis, initially relying on 5-minute TTLs plus its Flux change data capture service tailing MySQL binlogs to invalidate keys asynchronously [1]. For a while, that worked. Then traffic climbed past 150 million rows per second at peak, and teams wanted longer TTLs to push hit rates higher [1].
+
+Here is the plot twist: longer TTLs were good for infrastructure and terrible for correctness. Whenever an invalidation lagged or failed, a longer TTL let the stale value linger far longer; worse, conditional UPDATE and DELETE queries meant the write path could not always tell which rows to invalidate in the first place [1]. Every obvious fix traded hit rate for freshness, and engineers were stuck babysitting a manual explicit-invalidation API.
+
+💡 Insight: Uber's breakthrough was measuring actual end-to-end staleness instead of arguing about TTLs in the abstract. Measured staleness turned out to be negligible, which gave one table's TTL permission to jump from the 5-minute default to 24 hours while keeping a cache hit rate above 99.9% — and let the team retire the manual explicit-invalidation API entirely [1].
+
+If a 24-hour TTL can be safe at 150 million reads per second, what does that say about the default you picked for your profile service?
+
+## Deep Dive — Write-Through, Cache-Aside, and the Redis vs Memcached Split
+
+Building on Uber's experience, the mechanics become clearer. Two patterns dominate profile caches, and confusing them is a classic beginner-to-mid-level trap. Cache-aside lets the application read from the cache, load from the database on a miss, and populate the cache; it is simple and resilient because the database stays the source of truth [2]. Write-through pairs that read path with a write that updates both the database and the cache, keeping the two closer together at the cost of extra work on every write.
+
+On update, deleting the key beats overwriting it in most cases. A blind overwrite can race with a concurrent read that already loaded an older row, reintroducing the very staleness you were fixing; a delete simply forces the next reader to fetch the committed value. This leads directly to the storage decision, because distributed invalidation is where Redis and Memcached part ways.
+
+| Option | Real trade-off | When to actually use it |
+| --- | --- | --- |
+| Redis | Pub/sub fan-out, persistence, rich data structures, and built-in replication [4] [6] | Complex invalidation patterns, durability, or when the cache doubles as a coordination layer |
+| Memcached | Simpler architecture, lower memory overhead, straightforward horizontal scaling, no persistence [5] [7] | Pure ephemeral key-value caching where simplicity and memory efficiency dominate |
+| Redis + CDC | Event-driven reconciliation of writes the application cannot name [1] | High-throughput systems with conditional queries and strict staleness budgets |
+
+Moreover, Redis pub/sub gives every application node a way to hear about invalidation without polling, and Redis's optional persistence means a restart is not a total cache wipe [4]. Memcached stays faster for plain string caching and cheaper per gigabyte, but cross-node invalidation becomes your team's problem to coordinate [5]. AWS ElastiCache documentation highlights the operational side of this choice too: managed Redis adds replication and failover options that matter once staleness becomes an SLA [9].
+
+🔥 Hot Take: pub/sub is not a guarantee, it is a heads-up. Messages are fire-and-forget, so a subscriber that was briefly disconnected misses the event. Treating pub/sub as your only invalidation mechanism is how teams rediscover unbounded staleness the hard way; pair it with TTLs and a binlog/CDC backstop as Uber did [1].
+
+## Workflow — From Profile Edit to Every Node
+
+Therefore, a production write path needs layers rather than a single delete call. The flow below tells the whole story, from a user hitting Save to every application node agreeing on the fresh value:
+
+```mermaid
+flowchart TD
+    A["User updates profile"] --> B["App node writes to MySQL"]
+    B --> C{"Write succeeds?"}
+    C -- No --> D["Return error, leave cache untouched"]
+    C -- Yes --> E["DELETE cache key in Redis"]
+    E --> F["PUBLISH profile:invalidate"]
+    F --> G["Other app nodes evict local copies"]
+    F --> H["Flux-style CDC tails MySQL binlog"]
+    H --> I["Reconcile conditional writes and missed events"]
+    E --> J["Next read: cache miss"]
+    J --> K["Load fresh row, SETEX with jittered TTL"]
+    K --> L["Serve fresh profile"]
+```
+
+Step by step, the write commits to the database first, so no cache operation can ever advertise data that was never saved. Then the writing node deletes the key and publishes an invalidation event so peer nodes drop their local copies. Independently, a CDC pipeline tails the MySQL binlog to catch writes the application could not name — precisely the conditional UPDATE and DELETE case that broke naive invalidation [10]. Finally, the next read repopulates the cache with a jittered TTL, spreading expirations so the cache never empties all at once.
+
+🎯 Key Point: notice that invalidation has two paths — an immediate delete for speed and an asynchronous CDC reconciliation for correctness. Speed without reconciliation is how year-old rows survive.
+
+## Code Example — A Write-Through Pattern That Survives Concurrent Reads
+
+Translating that workflow into code keeps the design honest. The Python snippet accompanying this article implements cache-aside reads with jittered TTLs and a write-through update that deletes, publishes, then lets the CDC backstop handle anything the write path could not see.
+
+Here is what to pay attention to as you read it:
+
+- `read_profile` checks Redis first and only touches MySQL on a miss — the classic cache-aside shape [2].
+- `DEFAULT_TTL_SECONDS` plus `random.randint(0, 60)` adds jitter so thousands of profiles do not expire in the same second and stampede the database; Python's `random` module is more than adequate here [11].
+- `update_profile` commits to the database before removing the key, so a failed write never leaves a fresh cache value pointing at rolled-back data.
+- `redis_client.delete(key)` beats a blind `set`, because a racing reader cannot resurrect an older value over your new one.
+- `redis_client.publish(...)` fans the invalidation out to peer nodes, while the `subscribe_to_invalidations` listener evicts their local copies [6].
+
+💡 Insight: write the delete-and-publish pair as idempotent operations. Duplicate invalidation messages are harmless; missed ones are not. That single property makes retries and CDC reconciliation safe to layer on later.
+
+## Lessons Learned — What to Do Differently Tomorrow
+
+Consequently, the story comes full circle: the year-old photo was never a Redis bug or a Memcached limitation, it was an unbounded disagreement between two copies of the truth. Uber did not fix it by finding a magical TTL — they fixed it by measuring staleness, bounding it, and removing the manual invalidation API that tried to paper over the gap [1].
+
+Battle scars worth avoiding:
+
+- Do not treat pub/sub as a delivery guarantee; pair it with TTLs and a CDC or binlog tail [1].
+- Do not overwrite cache keys on update when a delete plus cache-aside refill avoids read/write races.
+- Do not set one TTL for every table; Uber's 24-hour exception worked because measured staleness justified it, not because 24 hours is a trendy number [1].
+- Do not skip TTL jitter, or your cache will occasionally look like a thundering herd of database queries.
+- Do not assume your write path knows which rows changed — conditional UPDATE and DELETE statements are the usual culprits [1].
+
+So what changes tomorrow? Pick the data whose staleness actually hurts users, instrument end-to-end freshness before tuning TTLs, and choose Redis when you need coordination and Memcached when you need pure, cheap speed [4] [5]. For a small profile service, TTL jitter plus delete-on-write is enough; once writes get conditional and traffic approaches millions of reads per second, add CDC reconciliation.
+
+Leave your team with one sentence: a TTL bounds how long a stale value lives, not how wrong it can be — only measuring staleness and reconciling writes closes that gap.
+
+---
+
+## Cache Invalidation Flow
+
+```mermaid
+flowchart TD
+    A["User updates profile"] --> B["App node writes to MySQL"]
+    B --> C{"Write succeeds?"}
+    C -- No --> D["Return error, leave cache untouched"]
+    C -- Yes --> E["DELETE cache key in Redis"]
+    E --> F["PUBLISH profile:invalidate"]
+    F --> G["Other app nodes evict local copies"]
+    F --> H["Flux-style CDC tails MySQL binlog"]
+    H --> I["Reconcile conditional writes and missed events"]
+    E --> J["Next read: cache miss"]
+    J --> K["Load fresh row, SETEX with jittered TTL"]
+    K --> L["Serve fresh profile"]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a user profile service that caches frequently accessed profiles. How would you implement cache invalidation when a user updates their profile, and what trade-offs would you consider between Redis and Memcached?
+
+**A:** Implement write-through caching with TTL-based expiration. On profile update, invalidate the cache by deleting the key and writing new data to both the database and cache. Redis offers pub/sub for automatic distributed invalidation, while Memcached requires manual coordination across nodes.
+
+</details>
+
+## Conclusion
+
+The year-old profile photo from the opening was never really about Redis or Memcached. It was about letting a TTL decide how wrong a service was allowed to be, without ever measuring that wrongness. Uber's journey — from 5-minute TTLs and manual invalidation calls to measured staleness, a 24-hour TTL at 99.9%+ hit rate, and a retired invalidation API — shows the way out [1]. Tomorrow, instrument staleness before you tune TTLs, delete on write with jittered expiration, add CDC reconciliation once conditional writes enter the picture, and pick Redis for coordination or Memcached for pure speed. Remember the line to share with your team: a TTL bounds how long a stale value lives, never how wrong it can be.
+
+---
+
+## References
+
+1. [Uber incident report](https://www.uber.com/us/en/blog/how-uber-serves-over-150-million-reads/) — article
+2. [Cache (computing) — Wikipedia](https://en.wikipedia.org/wiki/Cache_(computing)) — documentation
+3. [RFC 9111: HTTP Caching](https://datatracker.ietf.org/doc/html/rfc9111) — documentation
+4. [Redis — Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+5. [Memcached — Wikipedia](https://en.wikipedia.org/wiki/Memcached) — documentation
+6. [redis/redis — GitHub](https://github.com/redis/redis) — documentation
+7. [memcached/memcached — GitHub](https://github.com/memcached/memcached) — documentation
+8. [How To Install and Secure Redis on Ubuntu 22.04 — DigitalOcean](https://www.digitalocean.com/community/tutorials/how-to-install-and-secure-redis-on-ubuntu-22-04) — blog
+9. [Amazon ElastiCache Developer Guide — AWS Docs](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/WhatIs.html) — documentation
+10. [Change data capture — Wikipedia](https://en.wikipedia.org/wiki/Change_data_capture) — documentation
+11. [random — Python 3 Documentation](https://docs.python.org/3/library/random.html) — documentation
+12. [Cache coherence — Wikipedia](https://en.wikipedia.org/wiki/Cache_coherence) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

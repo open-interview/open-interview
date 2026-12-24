@@ -1,0 +1,196 @@
+---
+id: blog-1798126631626-the-89-req-s-wall-what-netflix
+title: "The 89 req/s Wall: What Netflix Learned When Model Serving Outgrew Deployment"
+slug: the-89-req-s-wall-what-netflix-learned-when-model-serving-outgrew-deployment
+date: "2026-12-24"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Netflix hit 89 req/s and 7.9s p99 while serving 1M inferences/sec. Learn how model deployment differs from serving, with real numbers, a diagram, and Python code."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/inference-in-netflixs-model-serving-from-classical-ml-to-llms-28ba6b9b08f1"
+    type: article
+  - title: Horizontal Pod Autoscaling — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: Services — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/concepts/services-networking/service/"
+    type: documentation
+  - title: BentoML GitHub Repository
+    url: "https://github.com/bentoml/BentoML"
+    type: documentation
+  - title: TorchServe GitHub Repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: TensorFlow Serving GitHub Repository
+    url: "https://github.com/tensorflow/serving"
+    type: documentation
+  - title: Hidden Technical Debt in Machine Learning Systems — ArXiv
+    url: "https://arxiv.org/abs/1502.03167"
+    type: paper
+  - title: Amazon SageMaker Developer Guide — AWS Documentation
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/"
+    type: documentation
+  - title: MLOps — Wikipedia
+    url: "https://en.wikipedia.org/wiki/MLOps"
+    type: documentation
+  - title: An Introduction to Kubernetes — DigitalOcean
+    url: "https://www.digitalocean.com/community/tutorials/an-introduction-to-kubernetes"
+    type: blog
+  - title: concurrent.futures — Launching parallel tasks — Python Documentation
+    url: "https://docs.python.org/3/library/concurrent.futures.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+Picture a peak streaming hour at Netflix: roughly 1 million inference requests per second flowing across hundreds of model types and versions, with recommendation inference running inside JVM-based workflows through JNI calls into native LibTorch and TensorFlow runtimes [1]. On paper, keeping inference in-process looks unbeatable—no network hop, no serialization, nothing extra to debug. Then the models grew heavier, inference fought workflow logic for the same CPUs, thread pools, and native memory, and a workload asking for 120 req/s managed only 89 req/s at ~7.9s p99 latency [1]. That single architectural decision is the real story behind the difference between model deployment and model serving.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix's member-scale ML platform served roughly 1 million inference requests per second across hundreds of model types and versions, with recommendation inference running inside JVM-based workflows via JNI calls to native LibTorch/TensorFlow runtimes. As models grew more compute-heavy, runtimes without Java bindings were blocked, inference competed with workflow logic for the same CPU, thread pools, and native memory, and the only way to scale inference was to scale the entire serving application.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Decouple model serving from application deployment so classical ML, deep learning, and LLMs could share one inference path with independent scaling, GPU support, and safe model rollouts, while staying within strict tail-latency budgets. |
+> | **Solution** | Netflix moved inference out of the workflow process into a unified Model Scoring Service / Unified Inference Service built on gRPC with the Open Inference Protocol (KServe V2), using NVIDIA Triton Inference Server for model loading, batching, and GPU scheduling plus vLLM and an OpenAI-compatible container for LLMs, with joint pre-publish validation, shadow-traffic canaries, and coordinated deploy/rollback. They benchmarked three placements—in-JVM JNI, a co-located inference container on the same host, and a remote dedicated inference cluster—and defaulted to remote inference while reserving co-location for latency-critical or very lightweight models. |
+> | **Outcome** | On a CPU recommendation workload averaging 16 MB and ~55,000 candidate items at 120 req/s, the legacy JVM/JNI setup handled only 89 req/s with ~7.9s p99 latency and ~1.7% errors; co-located native runtime on the same 256 CPUs handled the full load. Counterintuitively, the remote network hop added only ~2ms of a 681ms p50—most of the 161ms p50 gap came from queueing and thread contention inside the inference cluster. Tuning chunk size (8,000 to 6,000) and model instances per pod (24 to 32) cut remote p50 from 681ms to 609ms and p99 from 3,464ms to 2,345ms using 296 CPUs (~16% more than co-located), still ~16% slower at p50 and ~18% at p99 but independently scalable and GPU-capable. |
+> | **Lesson** | Splitting serving from deployment is an operational scaling trade-off, not a free latency win: the network hop is often negligible compared to in-process runtime choice (JNI vs native batched execution) and inference-cluster contention. Mature MLOps treats placement—in-process, co-located, or remote—as a per-model decision validated by controlled benchmarks and shadow rollouts. |
+
+---
+
+## Hook — A million QPS, a 7.9s p99, and a suspect that turned out to be innocent
+
+Picture this: a CPU recommendation workload averaging 16 MB with roughly 55,000 candidate items needs to sustain 120 req/s [1]. The legacy JVM/JNI setup delivers 89 req/s, ~7.9s p99 latency, and ~1.7% errors [1]. Sound familiar? Many developers respond by blaming the network the moment they split inference into its own service, because a remote call feels like an obvious tax. But when Netflix actually measured the hop, it accounted for only ~2ms of a 681ms p50 [1]. Here is the thing though: if the wire is innocent, where did the other hundreds of milliseconds go? That question is what separates a deployment mindset from a serving mindset, and the answer starts with the language teams use to describe the problem.
+
+## Problem — Two words teams use interchangeably until production bills them for it
+
+Building on that cliffhanger, the confusion begins with vocabulary. Deployment is the delivery machinery: CI/CD pipelines, infrastructure provisioning, artifact registries, rollout and rollback strategies, and monitoring hooks built with Kubernetes, Docker, Terraform, MLflow, SageMaker, GitHub Actions, or Jenkins [2][8]. Serving is the runtime contract users actually feel: the inference API, request routing, model loading, version selection, dynamic batching, and autoscaling implemented with TensorFlow Serving, TorchServe, BentoML, FastAPI, gRPC, NGINX, or Envoy [4][5][6].
+
+Consequently, the pain is not semantic—it is architectural. Treat serving as a footnote to deployment and inference ends up welded to the application's lifecycle: its thread pools, its native memory, its scaling unit, its release cadence. Hidden Technical Debt in Machine Learning Systems warned years ago that the model code is a small fraction of a production ML system [7], and the surrounding glue is exactly where latency budgets go to die.
+
+| Dimension | Deployment | Serving |
+|---|---|---|
+| Core question | How does the model reach production safely? | How does a request get a fast, correct prediction? |
+| Typical tools | Kubernetes, Terraform, MLflow, SageMaker, GitHub Actions [2][8] | TorchServe, TensorFlow Serving, BentoML, Envoy [4][5][6] |
+| Failure mode | Bad rollout, broken artifact, no rollback | Queueing, cold starts, thread contention, p99 spikes |
+| Scaling unit | Cluster, node pool, image pipeline | Replicas, model instances per pod, batch size |
+| Blast radius | Entire service or environment | One model version or traffic slice |
+
+⚠️ Watch Out: co-locating inference inside the serving application makes model scale and application scale the same knob. Need more inference capacity or a GPU? You scale business logic along with it, or you hit a hard wall when a runtime lacks Java bindings [1]. Netflix hit exactly that wall—and the measurements are humbling.
+
+## Real-World Case — Netflix
+
+Consequently, Netflix is the cleanest documented example of what happens when serving outgrows deployment. Its member-scale ML platform handled roughly 1 million inference requests per second across hundreds of model types and versions, with recommendation inference embedded in JVM workflows calling native LibTorch and TensorFlow runtimes through JNI [1]. Any runtime without Java bindings was blocked at the door, and inference competed with workflow logic for the same CPU, thread pools, and native memory [1]. Therefore, the only way to scale inference was to scale the entire serving application.
+
+The benchmark that made the cost undeniable ran that 16 MB, ~55,000-candidate CPU recommendation workload at 120 req/s [1]. The legacy JVM/JNI setup managed only 89 req/s with ~7.9s p99 latency and ~1.7% errors, while a co-located native runtime on the same 256 CPUs absorbed the full load [1]. ⚠️ Watch Out: winning a latency benchmark does not automatically make co-location the right architecture—it just means the current workload fits inside the current runtime.
+
+Then came the plot twist that challenge every assumption about remote inference. The remote network hop added only ~2ms of a 681ms p50, yet most of the 161ms p50 gap came from queueing and thread contention inside the inference cluster, not from the wire [1]. But wait, it gets better: tuning chunk size from 8,000 to 6,000 and model instances per pod from 24 to 32 cut remote p50 from 681ms to 609ms and p99 from 3,464ms to 2,345ms using 296 CPUs—about 16% more than co-located [1]. Even after tuning, remote serving stayed roughly 16% slower at p50 and 18% at p99, yet it became independently scalable and GPU-capable [1]. When new model families need runtimes and accelerators your application cannot host, that trade stops being a preference and becomes a requirement. So what does a clean separation actually look like under the hood?
+
+## Deep Dive — Latency, throughput, batching, and the concurrency tax
+
+Building on Netflix's numbers, serving is where latency, throughput, and cost collide. Latency is the time for one prediction (real-time paths often target <100ms, while batch pipelines can tolerate <1s), whereas throughput is predictions per second across the fleet [1][4]. Dynamic batching is the main lever between them: grouping requests amortizes model-load and kernel-launch overhead, but every extra millisecond spent filling a batch is a millisecond added to each request's p50.
+
+Specifically, a dedicated model server owns four responsibilities that deployment tooling should not have to guess at: request routing and version selection, model loading into CPU or GPU memory, batching and concurrency control, and health/readiness signals for autoscalers. Mature options include TensorFlow Serving [6], TorchServe [5], BentoML [4], and managed platforms such as Amazon SageMaker [8], usually sitting behind Envoy or NGINX for traffic splitting and A/B or shadow rollouts [3].
+
+| Option | What you gain | What you pay | When to use it |
+|---|---|---|---|
+| Co-located in-process inference | Lowest p50, zero network hop | Coupled scaling, shared threads and native memory, Java-binding lock-in | Small, stable models with tight latency budgets and one runtime |
+| Dedicated remote serving | Independent scaling, GPU-capable, any runtime | Extra hop (~2ms), queueing and contention to engineer away | Hundreds of model versions, heterogeneous runtimes, heavy compute [1] |
+
+Horizontal scaling adds pod replicas through the Kubernetes Horizontal Pod Autoscaler, while vertical scaling means larger CPU allocations or bigger GPU memory per pod [2]. 🔥 Hot Take: a 2ms network hop is almost never your latency problem; unbounded queues and saturated thread pools are [1]. That is why Netflix's biggest wins came from concurrency tuning—chunk size and instances per pod—rather than from swapping out the transport [1]. Versioning follows the same discipline: every model version is an API contract, so rollback means flipping a routing weight, not redeploying an application. This leads to the practical question of how deployment and serving actually hand off.
+
+## Workflow — From trained artifact to routed prediction and back again
+
+This leads to the handoff that keeps the two halves decoupled. The diagram below, 'Deployment to Serving Flow', traces a model from registration through rollout, inference, and the metrics loop that drives scaling and rollback.
+
+1. Train and register: a training job writes a versioned artifact and its metadata to a model registry, giving every candidate an immutable identity [9].
+2. Build and validate in CI/CD: the pipeline bundles model artifact plus runtime into a container and runs contract, latency, and memory checks before anything reaches a cluster [8].
+3. Roll out with Kubernetes: a canary release shifts a small traffic slice first; Kubernetes Services provide stable endpoints and load balancing across replicas [2][3].
+4. Route at the serving layer: Envoy or NGINX splits traffic by version for A/B or shadow testing, while TorchServe, TensorFlow Serving, or BentoML handles model loading and dynamic batching [4][5][6].
+5. Autoscale on the right signal: the Horizontal Pod Autoscaler watches CPU/GPU plus custom metrics such as p99 latency and queue depth, not just raw request count [2][10].
+6. Close the loop: error-rate or p99 regressions trigger an automatic routing rollback, and latency telemetry feeds back into chunk-size and replica tuning.
+
+💡 Insight: treat queue depth as a first-class production metric. Netflix's 161ms p50 gap was queueing and thread contention, which no amount of faster networking can fix [1]. To see how those ideas look in code, the next section builds the serving-side half of this pipeline.
+
+## Code Example — A versioned, batched inference service with backpressure
+
+To make that workflow concrete, the Python snippet below implements the serving-side half: canary version routing, dynamic batching, a bounded queue for backpressure, and a health endpoint an autoscaler can scrape. The inline comments flag the exact decisions that map back to the Netflix failure mode.
+
+## Lessons Learned — Battle scars and what to do differently tomorrow
+
+Here is the thing though: the benchmark numbers alone do not tell you which architecture to pick, because co-located inference won on latency while losing on flexibility [1]. The real lesson is that deployment and serving answer different questions, and conflating them hides the debt until your p99 is measured in seconds.
+
+Here are the battle scars worth avoiding:
+
+- ⚠️ Do not treat a benchmark win as an architecture verdict. Co-located native execution handled the 120 req/s load on 256 CPUs, but the JVM/JNI path blocked runtimes without Java bindings and could not add GPUs independently [1].
+- Measure p99 and queue depth before blaming the network. Only ~2ms of a 681ms p50 came from the remote hop; queueing and contention did the rest [1].
+- Tune concurrency deliberately. Moving chunk size from 8,000 to 6,000 and instances per pod from 24 to 32 cut remote p99 from 3,464ms to 2,345ms—a ~32% improvement without touching the model [1].
+- Bound every queue and shed load gracefully. An unbounded queue converts a brief spike into a multi-second latency cliff, exactly what 7.9s p99 looks like in the wild [1].
+- Version models like API contracts and automate canary rollouts with instant rollback, using proven model servers and Kubernetes autoscaling rather than bespoke glue [2][4][6][8].
+
+🎯 Key Point — when would you actually use each? Keep inference co-located for small, latency-critical models that share a single runtime; move to dedicated serving with TorchServe, TensorFlow Serving, BentoML, or SageMaker when you have many model versions, heterogeneous runtimes, GPU requirements, or a need to scale inference without scaling the application [4][5][6][8]. If this feels overwhelming, you are not alone—start with one versioned endpoint, one p99 graph, and one canary.
+
+---
+
+## Deployment to Serving Flow
+
+```mermaid
+flowchart LR
+  subgraph Deploy["Deployment Pipeline"]
+    A["Train and register versioned artifact"] --> B["CI/CD build, contract and latency tests"]
+    B --> C["Package container with runtime + model"]
+    C --> D["Kubernetes canary rollout and rollback"]
+  end
+  subgraph Serve["Serving Runtime"]
+    E["Envoy / NGINX traffic splitting"] --> F["Model server: TorchServe / TF Serving / BentoML"]
+    F --> G["Dynamic batching + version routing"]
+    G --> H["Bounded queue + CPU/GPU worker pool"]
+  end
+  D --> E
+  H --> I["Metrics: p50, p99, QPS, queue depth, errors"]
+  I --> J["HPA + latency-based autoscaling and rollback"]
+  J --> D
+  J --> F
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+Back at that peak streaming hour, Netflix was not slow because a network hop was expensive; it was paying for a deployment decision that had quietly become a serving bottleneck [1]. Deployment gets your model to production, but serving decides whether production survives your model. Tomorrow, draw a hard line between the pipeline that ships artifacts and the runtime that answers requests, then instrument p99 latency and queue depth before adding a single replica. Leave your team with one memorable insight: a 2ms network hop is cheap, but an unmanaged queue is a tax collected on every request [1].
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/inference-in-netflixs-model-serving-from-classical-ml-to-llms-28ba6b9b08f1) — article
+2. [Horizontal Pod Autoscaling — Kubernetes Documentation](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+3. [Services — Kubernetes Documentation](https://kubernetes.io/docs/concepts/services-networking/service/) — documentation
+4. [BentoML GitHub Repository](https://github.com/bentoml/BentoML) — documentation
+5. [TorchServe GitHub Repository](https://github.com/pytorch/serve) — documentation
+6. [TensorFlow Serving GitHub Repository](https://github.com/tensorflow/serving) — documentation
+7. [Hidden Technical Debt in Machine Learning Systems — ArXiv](https://arxiv.org/abs/1502.03167) — paper
+8. [Amazon SageMaker Developer Guide — AWS Documentation](https://docs.aws.amazon.com/sagemaker/latest/dg/) — documentation
+9. [MLOps — Wikipedia](https://en.wikipedia.org/wiki/MLOps) — documentation
+10. [An Introduction to Kubernetes — DigitalOcean](https://www.digitalocean.com/community/tutorials/an-introduction-to-kubernetes) — blog
+11. [concurrent.futures — Launching parallel tasks — Python Documentation](https://docs.python.org/3/library/concurrent.futures.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
