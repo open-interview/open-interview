@@ -1,0 +1,205 @@
+---
+id: blog-1798296690761-model-serving-vs-model-deploym
+title: "Model Serving vs. Model Deployment: The 18-Hour Job That Broke a Marketplace Feed"
+slug: model-serving-vs-model-deployment-the-18-hour-job-that-broke-a-marketplace-feed
+date: "2026-12-26"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Learn the difference between ML model deployment and serving through Whatnot's scaling story, with architecture, trade-offs, code, and lessons."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Whatnot incident report
+    url: "https://www.whatnot.com/engineering/6x-faster-ml-inference-why-online-batch"
+    type: article
+  - title: MLOps - Wikipedia
+    url: "https://en.wikipedia.org/wiki/MLOps"
+    type: documentation
+  - title: Kubernetes Deployments Documentation
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+    type: documentation
+  - title: MLflow Documentation
+    url: "https://mlflow.org/docs/latest/index.html"
+    type: documentation
+  - title: TensorFlow Serving Guide
+    url: "https://www.tensorflow.org/tfx/guide/serving"
+    type: documentation
+  - title: TorchServe GitHub Repository
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML Documentation
+    url: "https://docs.bentoml.com/en/latest/"
+    type: documentation
+  - title: Amazon SageMaker Real-Time Endpoints
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints.html"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+At Whatnot, a live-shopping marketplace, feed ranking once depended on a daily batch inference job that scored 10B+ buyer-seller pairs across Snowflake, S3, SageMaker Batch Transform, and Rockset. That 18-hour pipeline was losing 5% coverage every week as growth accelerated, costing roughly six figures in unrealized GMV per month for every percentage point lost [1]. The fix was not just "deploy the model better"—it was a fundamental shift from batch deployment thinking to real-time model serving. If the line between deployment and serving feels blurry, this story makes it painfully clear.
+
+---
+
+> ### Real-World Case — Whatnot
+>
+> Whatnot's feed ranking ran daily batch inference over 10B+ buyer-seller pairs (Snowflake → S3 → SageMaker Batch Transform → Rockset), an 18-hour job that was losing 5% coverage every week as the live-shopping marketplace grew, costing roughly six figures in unrealized GMV per month per percentage point. They rebuilt it as an online serving system on SageMaker Endpoints + TorchServe with a Chalk feature store, targeting <200ms p99, 300+ QPS, and three-nines reliability.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Batch scoring scaled as O(n×m) and couldn't use request-time show features or capture cold-start users; the first online version instead hit 700ms p99, ~98.9% success rate, hourly latency spikes, full TorchServe request queues with 503s, and CPU pegged despite large instances. |
+> | **Solution** | They separated deployment-time from serving-time work: added a Treelite/tl2cgen compilation step in the deployment pipeline to turn GBDT models into native C binaries, tuned thread pools/worker counts via systematic load testing, cached STS credentials to kill hourly refresh spikes, replaced DynamoDB with Redis and HTTP/1.1 with gRPC for 1500×150 feature-matrix fetches, and re-tuned autoscaling once the real bottleneck was understood. |
+> | **Outcome** | p99 latency dropped from ~700ms to 120ms (5.8x faster), reliability rose above 99.9%, feature fetch fell ~3x to 80ms p99, and the system now serves millions of predictions daily with full coverage; the companion feed-ranking migration also lifted For You Feed GMV by 7.5% and orders by 5.2%. |
+> | **Lesson** | Autoscaling by QPS failed for a counterintuitive reason: endpoint load was driven by feature-matrix size (how many sellers were live), not request volume, because synchronous feature fetches dominated worker time. Fixing the serving-path tail latency and compiling models at deploy time made standard QPS autoscaling work without complex scaling logic — deployment optimizations and serving optimizations are coupled, not independent. |
+
+---
+
+## Hook — When Batch Inference Can't Keep Up
+
+Picture a feed that decides what millions of shoppers see next. The model is smart, the features are rich, and the business depends on relevance. Then growth hits. The job that used to finish overnight starts bleeding into the next day, coverage slips, and every missed prediction quietly leaks revenue. Sound familiar? This is the moment many teams realize a trained model is only half the product. The other half is getting predictions to users fast, reliably, and at the right moment. That gap—between "the model exists" and "the model delivers value now"—is where the deployment vs. serving distinction lives [2].
+
+## Problem — Deployment Is Not Serving (and Confusing Them Hurts)
+
+Many developers lump everything after training into one bucket called "deployment." However, that shortcut hides two different jobs with different failure modes. **Model deployment** is about getting a model into a production environment safely: packaging artifacts, wiring CI/CD, provisioning infrastructure, setting up monitoring, and planning rollbacks [2][3]. **Model serving** is about the runtime: accepting requests, loading the right model version, routing traffic, returning predictions within a latency budget, and scaling under load. When teams treat them as the same thing, they optimize the wrong layer. A perfectly automated deployment pipeline cannot save a serving path that takes 700ms when the product needs 200ms. Consequently, the symptoms look mysterious—"the model is deployed"—but users still see stale or missing results.
+
+## Real-World Case — Whatnot
+
+Whatnot's original feed-ranking system ran as a massive daily batch workflow: pull data from Snowflake, land it in S3, run SageMaker Batch Transform, then publish results to Rockset. It worked—until scale turned it into a liability. The job took 18 hours, lost 5% coverage every week, and each lost point meant roughly six figures in unrealized GMV per month [1]. The team rebuilt the system as an online serving architecture on SageMaker Endpoints with TorchServe and a Chalk feature store, targeting <200ms p99 latency, 300+ QPS, and three-nines reliability [8]. The results were dramatic: p99 latency dropped from ~700ms to 120ms (5.8x faster), reliability rose above 99.9%, feature fetch fell about 3x to 80ms p99, and the system now serves millions of predictions daily with full coverage. A companion feed-ranking migration also lifted For You Feed GMV by 7.5% and orders by 5.2%. The lesson is not "batch is bad." The lesson is that the serving shape must match the product's decision timing.
+
+## Deep Dive — What Actually Changes Between Deployment and Serving
+
+Building on Whatnot's shift, the technical split becomes concrete. Deployment answers: *How does a model move from training to production safely?* It includes artifact versioning, container builds, infrastructure-as-code, canary releases, and observability hooks using tools like Kubernetes, MLflow, and SageMaker [3][4][8]. Serving answers: *How does a model respond to a request right now?* It includes inference APIs, model loading, batching, request routing, autoscaling, and tail-latency control using frameworks like TensorFlow Serving, TorchServe, or BentoML [5][6][7].
+
+| Dimension | Model Deployment | Model Serving |
+|---|---|---|
+| Primary goal | Ship models safely and repeatably | Return predictions fast and reliably |
+| Core tools | CI/CD, Docker, Kubernetes, MLflow, Terraform | FastAPI/gRPC, TorchServe, TF Serving, BentoML |
+| Key metrics | Deploy success rate, rollback time, drift alerts | p99 latency, QPS, error rate, cold-start time |
+| Scaling focus | Environment provisioning, replica rollout | Autoscaling, GPU/CPU allocation, request batching |
+| Risk | Bad release, config drift, broken pipeline | Timeouts, overload, stale versions, tail latency |
+
+The key trade-offs are classic: latency vs. throughput, batch vs. real-time inference, and cost vs. freshness. Batch inference can be cheaper and simpler for non-urgent decisions. Real-time serving costs more operationally but unlocks decisions at the moment of user intent—exactly what a live feed needs [5][7].
+
+## Workflow — From Model Artifact to Live Predictions
+
+This leads to a practical workflow teams can reuse. First, package and register the model with metadata (version, training data, metrics) so deployment is traceable [4]. Second, deploy through CI/CD into a controlled environment with infrastructure defined as code and health checks wired in [3]. Third, expose a serving layer that handles version routing, autoscaling, and observability. Finally, monitor both systems separately: pipeline health for deployment, and latency/error/SLOs for serving [8].
+
+```mermaid
+flowchart LR
+    A[Train & Evaluate Model] --> B[Register Artifact + Version]
+    B --> C[CI/CD Pipeline]
+    C --> D[Deploy to Runtime Environment]
+    D --> E[Model Serving Endpoint]
+    E --> F[Load Balancer / Router]
+    F --> G[Autoscaled Replicas]
+    G --> H[Real-time Prediction Response]
+    E --> I[Monitoring: Latency, Errors, QPS]
+    I --> J[Rollback or Canary Shift]
+    J --> D
+```
+
+Notice the feedback loop: serving metrics inform deployment decisions. If p99 latency spikes or a new version degrades quality, the deployment system needs a fast rollback path. The two systems are distinct, but they must cooperate.
+
+## Code Example — A Minimal Serving API with Versioning and Health Checks
+
+Here is a small Python example that illustrates the serving side: a prediction endpoint with explicit model versioning, a health check for orchestrators, and basic latency measurement. In production, teams often swap the in-memory model dictionary for a managed server like TorchServe or BentoML behind a gateway [6][7], but the serving concerns stay the same [5].
+
+```python
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import time
+
+app = FastAPI()
+
+# Model registry: maps version -> loaded model object (stand-in for real models)
+MODELS = {
+    "v1": lambda features: features * 2,      # baseline model
+    "v2": lambda features: features * 2 + 1,  # candidate model
+}
+DEFAULT_VERSION = "v2"  # default route for new traffic
+
+class PredictRequest(BaseModel):
+    features: float
+    model_version: str | None = None  # optional explicit version for canaries/tests
+
+@app.get("/health")
+def health():
+    # Liveness/readiness signal for load balancers and Kubernetes probes
+    return {"status": "ok", "models_loaded": list(MODELS.keys())}
+
+@app.post("/predict")
+def predict(req: PredictRequest):
+    version = req.model_version or DEFAULT_VERSION
+    model = MODELS.get(version)
+    if model is None:
+        # Fail fast on unknown versions to avoid silent bad rollouts
+        raise HTTPException(status_code=400, detail=f"Unknown model version: {version}")
+
+    start = time.perf_counter()
+    prediction = model(req.features)  # run inference
+    latency_ms = (time.perf_counter() - start) * 1000
+
+    return {
+        "model_version": version,
+        "prediction": prediction,
+        "latency_ms": round(latency_ms, 3),  # track per-request latency
+    }
+```
+
+What this code shows: the serving layer owns runtime behavior—health checks, version selection, request validation, and latency visibility. What it does not show (by design) is deployment: container builds, CI/CD promotion, infrastructure provisioning, and rollback automation. That separation is the whole point.
+
+## Lessons Learned — Ship the Pipeline, Then Respect the Runtime
+
+So what should change tomorrow? First, name the two systems separately in design docs and dashboards. If a team tracks "model deployed" but not p99 latency or QPS, it is flying blind [2]. Second, match inference mode to product timing: batch for offline analytics, online serving for user-facing decisions that need freshness. Third, bake in serving controls early—versioned endpoints, health probes, autoscaling, and rollback triggers—before traffic arrives [8]. Fourth, watch the common traps: cold starts that blow latency budgets, silent model-version drift, and pipelines that "succeed" while coverage quietly drops. If this feels like a lot, that is normal. The good news is that the mental model is simple: deployment gets the model to production; serving makes the model useful in production. Whatnot's 18-hour batch job was not a failure of effort—it was a mismatch of runtime shape. Once the serving layer matched the product's need for real-time decisions, the system didn't just get faster; it started capturing value that was already there [1].
+
+---
+
+## Deployment-to-Serving Flow
+
+```mermaid
+flowchart LR
+    A[Train & Evaluate Model] --> B[Register Artifact + Version]
+    B --> C[CI/CD Pipeline]
+    C --> D[Deploy to Runtime Environment]
+    D --> E[Model Serving Endpoint]
+    E --> F[Load Balancer / Router]
+    F --> G[Autoscaled Replicas]
+    G --> H[Real-time Prediction Response]
+    E --> I[Monitoring: Latency, Errors, QPS]
+    I --> J[Rollback or Canary Shift]
+    J --> D
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+Whatnot's story brings the distinction into focus: deployment is how a model reaches production safely, while serving is how a model delivers predictions under real-world latency and reliability pressure. When those two jobs are designed separately—but wired together through versioning, monitoring, and rollback loops—teams stop fighting invisible bottlenecks. The next time a model "works" but users still get stale or slow results, the question to ask is simple: is this a deployment problem, or a serving problem?
+
+---
+
+## References
+
+1. [Whatnot incident report](https://www.whatnot.com/engineering/6x-faster-ml-inference-why-online-batch) — article
+2. [MLOps - Wikipedia](https://en.wikipedia.org/wiki/MLOps) — documentation
+3. [Kubernetes Deployments Documentation](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) — documentation
+4. [MLflow Documentation](https://mlflow.org/docs/latest/index.html) — documentation
+5. [TensorFlow Serving Guide](https://www.tensorflow.org/tfx/guide/serving) — documentation
+6. [TorchServe GitHub Repository](https://github.com/pytorch/serve) — documentation
+7. [BentoML Documentation](https://docs.bentoml.com/en/latest/) — documentation
+8. [Amazon SageMaker Real-Time Endpoints](https://docs.aws.amazon.com/sagemaker/latest/dg/realtime-endpoints.html) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

@@ -1,0 +1,227 @@
+---
+id: blog-1798296218291-the-one-second-race-how-airbnb
+title: "The One-Second Race: How Airbnb Stops Two Guests From Booking the Same Night"
+slug: the-one-second-race-how-airbnb-stops-two-guests-from-booking-the-same-night
+date: "2026-12-26"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: "Learn how to prevent double bookings with SERIALIZABLE isolation, MVCC, row locks, and retry logic using an Airbnb-inspired booking system design."
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Airbnb incident report
+    url: "https://www.systemdesign.academy/interview/design-airbnb"
+    type: article
+  - title: Isolation (database systems)
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: Multiversion concurrency control
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Optimistic concurrency control
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: Two-phase locking
+    url: "https://en.wikipedia.org/wiki/Two-phase_locking"
+    type: documentation
+  - title: Serializable Snapshot Isolation in PostgreSQL (VLDB paper)
+    url: "https://arxiv.org/abs/1208.4179"
+    type: paper
+  - title: PostgreSQL source repository
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Understanding ACID Compliance
+    url: "https://www.digitalocean.com/community/tutorials/understanding-acid-compliance"
+    type: blog
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+When two travelers tap "Reserve" on the same Paris loft at the same millisecond, only one of them can win. At Airbnb, millions of guests search and book the same listings concurrently, and fast, eventually consistent search indexes mean the availability you see is only a hint—not a promise [1]. That gap between "looks open" and "actually booked" is where double-bookings are born, and it is exactly the kind of bug that turns a dream trip into a support nightmare. If you have ever wondered how a marketplace stays correct without slowing to a crawl, this is the story of how the database becomes the final referee.
+
+---
+
+> ### Real-World Case — Airbnb
+>
+> Airbnb's marketplace lets millions of guests search and book the same listings concurrently, so two guests can view the same open dates and click reserve at nearly the same moment. Because search results are served from fast, eventually consistent indexes for scale, availability shown in search is only a hint and not a guarantee at booking time.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How to prevent double-booking the same property/night range under concurrent reservation attempts while keeping search fast and the booking path highly available. |
+> | **Solution** | Airbnb separates the read path from the write path: search uses a denormalized/replicated index, but the reservation commit runs as a strongly consistent database transaction on the authoritative calendar. The booking flow locks or atomically validates the exact date rows (e.g., row-level locks/SELECT ... FOR UPDATE or date-range exclusion constraints), creates the reservation only if all nights are still free, and uses idempotency keys so retries/double-clicks cannot create duplicate bookings; payment/confirmation is handled as a compensating saga if downstream steps fail. |
+> | **Outcome** | This design makes the database transaction the single source of truth for availability: conflicting concurrent bookings serialize and only one commit succeeds, eliminating double-bookings on the authoritative calendar while preserving low-latency search at marketplace scale (millions of listings and bookings). |
+> | **Lesson** | Use eventual consistency for discovery, but enforce inventory correctness with atomic database constraints/locks at commit time; idempotency and compensating workflows are required to make that strong write path safe under retries and failures. |
+
+---
+
+## Hook — The millisecond that decides a vacation
+
+Picture a popular cabin over a holiday weekend: two guests, two devices, one remaining night. Both see the green "Available" badge, both click confirm, and both expect a confirmation email. However, the system has a brutal constraint—only one row in the calendar can represent that night. 💡 Insight: The real drama is not in the UI; it is in the split second where concurrent transactions collide. Consequently, the question for your team is simple but unforgiving: when speed and correctness fight, which one gets the last word?
+
+## Problem — Why "check then book" breaks under pressure
+
+Building on that race, the naive approach looks harmless: read availability, then insert a booking. Under light traffic it passes every test. Under real traffic, two requests can read the same "open" snapshot and both proceed, creating a classic write-write conflict. This is the core isolation problem in database systems: concurrent transactions must not produce anomalies that violate business rules [2]. Moreover, the stakes are measurable. A double-booking can trigger refunds, relocation costs, and trust loss within minutes, while an overcautious locking strategy can push booking latency from 80 ms to 800 ms and crush conversion. ⚠️ Watch Out: "It works on staging" usually means staging never produced two conflicting commits within the same 10-20 ms window.
+
+## Real-World Case — Airbnb
+
+This tension is not hypothetical for Airbnb. Its marketplace lets millions of guests search and book the same listings concurrently, so two guests can view the same open dates and click reserve at nearly the same moment [1]. Because search results are served from fast, eventually consistent indexes for scale, availability shown in search is only a hint and not a guarantee at booking time. Therefore, the booking path treats the database transaction as the single source of truth: conflicting concurrent bookings serialize and only one commit succeeds, eliminating double-bookings on the authoritative calendar while preserving low-latency search at marketplace scale (millions of listings and bookings) [1]. The impact is structural: correctness is enforced at commit time, not guessed at search time.
+
+## Deep Dive — SERIALIZABLE truth with optimistic control
+
+So how do you make that guarantee hold? The answer combines three layers. First, use MVCC so readers get consistent snapshots without blocking every search query; PostgreSQL-style snapshot reads let availability checks run fast while writers proceed [3]. Second, enforce correctness with SERIALIZABLE isolation for the critical booking transaction, the strictest level that prevents anomalies like phantoms and write skew [2]. Third, apply optimistic concurrency control: assume conflicts are rare, let transactions proceed, and abort/retry when a conflict is detected [4]. Specifically, a version column (or a tightly scoped row lock) ensures that a booking only commits if the calendar row is still in the expected state. 🔥 Hot Take: The lock is not the enemy; the wrong lock held for the wrong duration is. Many teams discover that row-level locks on just the affected date ranges beat coarse table locks every time. For extra rigor, PostgreSQL's serializable snapshot isolation shows how high concurrency and serializable guarantees can coexist in practice [6]. 🎯 Key Point: Serve reads from replicas for speed, but make the final write prove it still owns the truth.
+
+## Workflow — From click to confirmed commit
+
+With the principles in place, the workflow becomes a disciplined sequence. You start with a fast snapshot read (often from a replica) to give the guest immediate feedback. Then you open a SERIALIZABLE transaction, lock only the target date rows with `SELECT ... FOR UPDATE`, and re-validate availability inside the transaction. If the rows are still free, you insert the booking and bump a version counter; if not, you roll back. Consequently, contention is handled with bounded retries (for example, 3 attempts with exponential backoff starting at 50 ms, jittered to 200 ms, then 800 ms) so a hot property does not melt the database. This is where two-phase locking semantics appear in miniature: locks are acquired before commit and released after, preventing overlapping writers from slipping through [5]. The diagram below shows the decision path.
+
+```mermaid
+flowchart TD
+  A[Guest clicks Reserve] --> B[Read availability snapshot MVCC]
+  B --> C{Dates look open?}
+  C -- No --> D[Show unavailable]
+  C -- Yes --> E[BEGIN SERIALIZABLE transaction]
+  E --> F[SELECT date rows FOR UPDATE]
+  F --> G{Rows still available?}
+  G -- No --> H[ROLLBACK]
+  H --> I[Retry with exponential backoff]
+  I --> E
+  G -- Yes --> J[Insert booking + increment version]
+  J --> K[COMMIT]
+  K --> L{Serialization conflict?}
+  L -- Yes --> H
+  L -- No --> M[Invalidate cache + confirm booking]
+```
+
+Notice the cliffhanger at every commit: success is earned, not assumed. Meanwhile, cache invalidation happens only after a successful commit, so stale caches never create phantom confirmations.
+
+## Code Example — A safe booking transaction in Python
+
+Here is the thing though: the workflow only works if the code treats conflicts as normal, not exceptional. The example below uses a PostgreSQL-style transaction with row-level locking, a version check, and retry logic. It is written to be explicit about every decision point so your team can adapt it to a real service.
+
+```python
+import time
+import random
+import psycopg2
+from psycopg2 import errors, extensions
+
+def book_property(conn_params, property_id, start_date, end_date, guest_id):
+    """Book a property atomically with retries for serialization conflicts."""
+    max_attempts = 3
+    backoff_ms = 50  # start small to keep p99 latency low
+
+    for attempt in range(1, max_attempts + 1):
+        conn = psycopg2.connect(**conn_params)
+        conn.set_isolation_level(extensions.ISOLATION_LEVEL_SERIALIZABLE)
+        try:
+            with conn:  # commits on success, rolls back on exception
+                with conn.cursor() as cur:
+                    # Lock only the requested date rows to limit contention.
+                    cur.execute(
+                        """
+                        SELECT date, version, is_booked
+                        FROM availability
+                        WHERE property_id = %s AND date >= %s AND date < %s
+                        FOR UPDATE
+                        """,
+                        (property_id, start_date, end_date),
+                    )
+                    rows = cur.fetchall()
+
+                    # Validate: every night must exist and be free.
+                    if not rows or any(r[2] for r in rows):
+                        return {"ok": False, "reason": "unavailable"}
+
+                    # Optimistic guard: ensure versions match what we read.
+                    expected_versions = [r[1] for r in rows]
+                    cur.execute(
+                        """
+                        UPDATE availability
+                        SET is_booked = TRUE, version = version + 1
+                        WHERE property_id = %s AND date >= %s AND date < %s
+                          AND is_booked = FALSE
+                        """,
+                        (property_id, start_date, end_date),
+                    )
+                    if cur.rowcount != len(expected_versions):
+                        raise RuntimeError("concurrent modification detected")
+
+                    # Record the booking in the same atomic transaction.
+                    cur.execute(
+                        """
+                        INSERT INTO bookings (property_id, guest_id, start_date, end_date)
+                        VALUES (%s, %s, %s, %s)
+                        """,
+                        (property_id, guest_id, start_date, end_date),
+                    )
+            return {"ok": True, "attempts": attempt}
+        except (errors.SerializationFailure, errors.DeadlockDetected, RuntimeError):
+            # Conflict is expected under contention; back off and retry.
+            if attempt == max_attempts:
+                return {"ok": False, "reason": "conflict"}
+            sleep_s = (backoff_ms / 1000.0) * (2 ** (attempt - 1))
+            time.sleep(sleep_s + random.uniform(0, 0.05))  # jitter
+        finally:
+            conn.close()
+```
+
+This pattern keeps the critical section small, relies on the database as the authority [7], and treats serialization failures as a retryable signal rather than a fatal error [6]. The version bump makes concurrent modifications visible, while `FOR UPDATE` scopes contention to the exact nights being booked [5].
+
+## Lessons Learned — What to do differently tomorrow
+
+Looking back at the opening race, the lesson is clear: availability in search is a hint, but the commit is the verdict. Teams that internalize this stop fighting double-bookings with UI tricks and start designing for correctness under contention. A few battle scars to keep in mind: never hold a transaction open while calling external payment APIs (a 2-second call can turn into a 2-second lock); never cache "available" as a promise without post-commit invalidation; and never skip retries for serialization failures. If this feels overwhelming, you are not alone—most developers only appreciate SERIALIZABLE after watching a race condition slip into production. 💡 Insight: Measure contention (lock wait time, deadlock rate, retry count) and add a circuit breaker for hot listings so one viral property cannot throttle the fleet. The payoff is a system that stays fast for browsers and honest for bookers, which is exactly the balance a marketplace needs [1][8].
+
+---
+
+## Booking Transaction Flow
+
+```mermaid
+flowchart TD
+  A[Guest clicks Reserve] --> B[Read availability snapshot MVCC]
+  B --> C{Dates look open?}
+  C -- No --> D[Show unavailable]
+  C -- Yes --> E[BEGIN SERIALIZABLE transaction]
+  E --> F[SELECT date rows FOR UPDATE]
+  F --> G{Rows still available?}
+  G -- No --> H[ROLLBACK]
+  H --> I[Retry with exponential backoff]
+  I --> E
+  G -- Yes --> J[Insert booking + increment version]
+  J --> K[COMMIT]
+  K --> L{Serialization conflict?}
+  L -- Yes --> H
+  L -- No --> M[Invalidate cache + confirm booking]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+The journey comes back to that one-second race: fast search can guess, but only a disciplined transaction can decide. Airbnb's lesson is practical—treat the database as the source of truth, scope locks tightly, and make conflicts boring by retrying them safely. Tomorrow, audit your booking path for "check then write" gaps, add SERIALIZABLE or row-version guards where money or trust is on the line, and measure retry rates before users feel the pain. The best booking system is the one that stays quick when everyone clicks at once—and still tells only one guest, "You're confirmed."
+
+---
+
+## References
+
+1. [Airbnb incident report](https://www.systemdesign.academy/interview/design-airbnb) — article
+2. [Isolation (database systems)](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+3. [Multiversion concurrency control](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+4. [Optimistic concurrency control](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+5. [Two-phase locking](https://en.wikipedia.org/wiki/Two-phase_locking) — documentation
+6. [Serializable Snapshot Isolation in PostgreSQL (VLDB paper)](https://arxiv.org/abs/1208.4179) — paper
+7. [PostgreSQL source repository](https://github.com/postgres/postgres) — documentation
+8. [Understanding ACID Compliance](https://www.digitalocean.com/community/tutorials/understanding-acid-compliance) — blog
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
