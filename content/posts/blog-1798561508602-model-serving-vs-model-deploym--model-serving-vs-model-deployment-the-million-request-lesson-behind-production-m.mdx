@@ -1,0 +1,269 @@
+---
+id: blog-1798561508602-model-serving-vs-model-deploym
+title: "Model Serving vs. Model Deployment: The Million-Request Lesson Behind Production ML"
+slug: model-serving-vs-model-deployment-the-million-request-lesson-behind-production-m
+date: "2026-12-29"
+author: "Satishkumar Dhule"
+channel: devops
+category: devops
+difficulty: beginner
+tags: ["mlops", "deployment"]
+description: "Learn the real difference between ML model deployment and serving, with Netflix's 1M req/s lesson, trade-offs, workflow, and Python code."
+question: "Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?"
+sources:
+  - title: Netflix incident report
+    url: "https://netflixtechblog.com/state-of-routing-in-model-serving-16e22fe18741"
+    type: article
+  - title: MLOps - Wikipedia
+    url: "https://en.wikipedia.org/wiki/MLOps"
+    type: documentation
+  - title: Kubernetes Deployments
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/deployment/"
+    type: documentation
+  - title: Deploy models for inference - Amazon SageMaker
+    url: "https://docs.aws.amazon.com/sagemaker/latest/dg/how-it-works-deployment.html"
+    type: documentation
+  - title: TensorFlow Serving
+    url: "https://github.com/tensorflow/serving"
+    type: documentation
+  - title: TorchServe
+    url: "https://github.com/pytorch/serve"
+    type: documentation
+  - title: BentoML
+    url: "https://github.com/bentoml/BentoML"
+    type: documentation
+  - title: MLflow
+    url: "https://github.com/mlflow/mlflow"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| beginner | devops | mlops, deployment |
+
+When Netflix routes roughly 1 million model inference requests per second across hundreds of model types for recommendations, commerce, and payment fraud detection, a blurry line between "deploying" a model and "serving" it becomes a business risk [1]. To let researchers ship new models without forcing client microservices to change, Netflix introduced Switchboard, a mandatory gRPC proxy for context-aware routing, A/B traffic splitting, shadow mode, canaries, and instant rollback [1]. That story is the perfect entry point for understanding a distinction that trips up many teams: deployment gets a model into production safely, while serving decides how that model answers real traffic in real time.
+
+---
+
+> ### Real-World Case — Netflix
+>
+> Netflix built a centralized ML model serving platform handling about 1 million requests per second across hundreds of model types and versions for title recommendations, commerce, and payment fraud detection. To let researchers iterate on models without changing client microservices, it introduced Switchboard, a mandatory gRPC proxy used by over 30 client services for context-aware routing, A/B traffic splitting, shadow mode, canaries, and instant rollback.
+>
+> | | |
+> |---|---|
+> | **Challenge** | As traffic scaled, putting a single routing service in the hot path became dangerous: Switchboard had to deserialize and re-serialize large gRPC payloads just to pick a model, adding 10-20ms per request and amplifying tail latency until latency-sensitive clients hit end-user-visible timeouts. Worse, it became a shared single point of failure where a surge of bad or slow requests from one tenant could cascade errors back through the router and degrade unrelated ML experiences. |
+> | **Solution** | Netflix kept the centralized control plane but removed the router from the data path. The 'Objective' abstraction decouples business use cases from concrete model IDs, while researcher-authored Switchboard Rules (distributed via Gutenberg) are split into model-serving config and routing rules. A new lightweight service, Lightbulb, consumes only minimal use-case context to return a routingKey header plus ObjectiveConfig; Envoy sidecars already used for Netflix's egress traffic read that header and forward the unopened payload directly to the right model cluster VIP, with client-side caching and fallback if Lightbulb fails. |
+> | **Outcome** | The platform sustains ~1M requests per second across hundreds of models and 30+ client services while eliminating the 10-20ms payload unpacking hop and the shared-fate failure mode of a central proxy. In the companion inference benchmark on a CPU recommendation workload (16MB, 55,000 candidates, 120 req/s offered), moving execution out of the JVM/JNI process into a native co-located container raised sustained throughput from 89 to 119 req/s and cut p99 latency from 7.85s to 1.13s with errors dropping from 1.7% to zero; the network hop to a remote inference cluster added only ~2ms of a 681ms median, showing queueing and thread contention dominate over network cost. |
+> | **Lesson** | Centralize the deployment control plane (versioning, experiments, shadow/canary gating, rollback) but keep the serving hot path thin: separate routing metadata from large inference payloads, rely on existing sidecar proxies for data-plane routing, and isolate tenants with per-model concurrency limits. Model placement (in-process, co-located, or remote cluster) is a deployment trade-off between tail latency and independent scaling/GPU access, and must be measured on your own workload. |
+
+---
+
+## Hook — When a million predictions per second can't wait
+
+Imagine a recommendation model that works perfectly in a notebook, then collapses under live traffic because the runtime cannot route requests, load the right version, or scale fast enough. That gap is where production ML systems either earn trust or lose it.
+
+- **The stakes:** User experience, revenue, and fraud decisions can depend on sub-second predictions.
+- **The tension:** Shipping a model artifact is not the same as delivering reliable inference.
+- **The question:** If the model is "deployed," why are users still seeing timeouts?
+
+🎯 **Key Point:** Deployment is about getting the system ready. Serving is about making every request count.
+
+## Problem — Two words teams use interchangeably (and pay for later)
+
+Many developers discover this the hard way: a pipeline marks a model as "live," yet latency spikes, rollbacks are messy, and clients break when versions change. The root cause is often a mental model problem, not a math problem. MLOps maturity depends on separating responsibilities clearly [2].
+
+**What goes wrong when the line is blurry:**
+- Teams ship artifacts without a safe runtime rollback path.
+- Infrastructure scales pods, but the inference layer still queues requests.
+- Product teams cannot run canaries or shadow tests without client rewrites.
+
+| Dimension | Model Deployment | Model Serving |
+|---|---|---|
+| Primary goal | Move model + dependencies to production safely | Respond to inference requests reliably |
+| Core concerns | CI/CD, infra provisioning, monitoring, rollback | Request routing, versioning, batching, autoscaling |
+| Typical tools | Kubernetes, Docker, Terraform, MLflow, SageMaker [3][4] | FastAPI/gRPC, TensorFlow Serving, TorchServe, BentoML [5][6][7] |
+| Failure mode | Bad release, broken environment, drift | High latency, timeouts, wrong model version |
+| Success metric | Release frequency, rollback safety | p99 latency, throughput, error rate |
+
+⚠️ **Watch Out:** A green deployment dashboard does not guarantee healthy inference. You can deploy successfully and still serve badly.
+
+## Real-World Case — Netflix
+
+Netflix's experience makes the distinction concrete. The company built a centralized ML model serving platform handling about 1 million requests per second across hundreds of model types and versions for title recommendations, commerce, and payment fraud detection [1]. To let researchers iterate without changing client microservices, it introduced Switchboard, a mandatory gRPC proxy used by over 30 client services for context-aware routing, A/B traffic splitting, shadow mode, canaries, and instant rollback [1].
+
+**Why this mattered:**
+- The platform eliminated a 10-20ms payload unpacking hop and removed a shared-fate failure mode of a central proxy [1].
+- In a companion CPU recommendation benchmark (16MB payload, 55,000 candidates, 120 req/s offered), moving execution out of the JVM/JNI process into a native co-located container raised sustained throughput from 89 to 119 req/s and cut p99 latency from 7.85s to 1.13s, with errors dropping from 1.7% to zero [1].
+- The network hop to a remote inference cluster added only ~2ms of a 681ms median, showing queueing and thread contention dominate over network cost [1].
+
+💡 **Insight:** Netflix's win came from treating serving as a runtime product with routing and isolation guarantees, not just a deployment target.
+
+## Deep Dive — What actually differs under the hood
+
+Building on Netflix's lesson, the technical split becomes easier to see. Deployment is the delivery pipeline; serving is the execution path. Both matter, but they optimize for different constraints [2].
+
+**Deployment responsibilities (before and around release):**
+- Package models and dependencies reproducibly (containers, artifacts, metadata) [3].
+- Automate CI/CD, infrastructure setup, and environment promotion with tools like MLflow or SageMaker pipelines [4][8].
+- Define monitoring, alerting, and rollback strategies so a bad model can be reversed quickly.
+
+**Serving responsibilities (on every request):**
+- Expose stable inference APIs (REST/gRPC) and load the correct model version [5][6].
+- Route traffic for A/B tests, canaries, and shadow runs without breaking clients [1].
+- Autoscale replicas, manage warm pools, and balance latency vs throughput.
+
+**Key trade-offs to make explicit:**
+- **Latency vs throughput:** Batching improves throughput but can hurt p99 latency.
+- **Real-time vs batch:** Real-time needs tight SLOs (<100ms targets are common); batch can tolerate seconds or minutes.
+- **Cold start vs cost:** Keeping models warm reduces latency but increases spend.
+- **Centralized vs co-located execution:** Netflix's data showed runtime contention often hurts more than network hops [1].
+
+🔥 **Hot Take:** If your team debates "which model server to pick" before defining rollout, routing, and rollback, you're optimizing the engine while ignoring the steering wheel.
+
+## Workflow — From commit to prediction
+
+This leads to a practical workflow you can apply. The cleanest mental model is a two-lane system: a deployment lane that ships safely, and a serving lane that handles traffic intelligently.
+
+**Step-by-step flow:**
+1. **Train & register:** Produce a versioned model artifact and metadata (e.g., MLflow) [8].
+2. **Package & deploy:** Build an image, provision infra, and roll out via Kubernetes/SageMaker with health checks [3][4].
+3. **Load & warm:** Serving layer loads the model, warms caches, and exposes `/health` and `/predict`.
+4. **Route & control:** Send traffic by version, run canaries/shadow tests, and split A/B cohorts [1].
+5. **Observe & rollback:** Track latency, errors, saturation, and drift; roll back instantly on regression.
+
+```mermaid
+flowchart LR
+    A[Train & Register Model] --> B[CI/CD Build & Test]
+    B --> C[Deploy to Cluster]
+    C --> D[Model Server Loads Version]
+    D --> E{Traffic Router}
+    E -->|Canary 5%| F[Model v2]
+    E -->|Stable 95%| G[Model v1]
+    F --> H[Metrics: p99, QPS, Errors]
+    G --> H
+    H -->|Regression| I[Instant Rollback]
+    H -->|Healthy| J[Gradual Rollout]
+```
+
+**What to monitor in production:**
+- Latency percentiles (p50/p95/p99), QPS, error rate, saturation.
+- Model/version distribution, cache hit rate, cold-start count.
+- Business signals (CTR, fraud catch rate) alongside system metrics [2].
+
+## Code Example — A minimal serving API with deployment-aware knobs
+
+The workflow becomes tangible with a small serving layer. The code below focuses on serving concerns: a stable prediction API, model version selection, health checks, and per-request latency. Deployment concerns (container build, Kubernetes rollout, CI/CD) sit outside this process but configure it through environment variables.
+
+```python
+from fastapi import FastAPI, HTTPException
+from pydantic import BaseModel
+import os
+import time
+
+app = FastAPI()
+
+# Serving concern: a simple in-memory model registry with explicit versions.
+MODELS = {
+    "v1": lambda features: sum(features) / len(features),          # baseline: mean
+    "v2": lambda features: sorted(features)[len(features) // 2],    # candidate: median
+}
+
+# Deployment concern injected at runtime: which version is the default.
+DEFAULT_MODEL_VERSION = os.getenv("MODEL_VERSION", "v1")
+
+class PredictRequest(BaseModel):
+    features: list[float]
+    model_version: str | None = None  # allows routing/canary decisions upstream
+
+@app.get("/health")
+def health():
+    # Serving concern: liveness/readiness signal for orchestrators.
+    return {"status": "ok", "default_model_version": DEFAULT_MODEL_VERSION}
+
+@app.post("/predict")
+def predict(request: PredictRequest):
+    version = request.model_version or DEFAULT_MODEL_VERSION
+    model = MODELS.get(version)
+    if model is None:
+        raise HTTPException(status_code=404, detail=f"Model version '{version}' not found")
+    if not request.features:
+        raise HTTPException(status_code=400, detail="features must not be empty")
+
+    start = time.perf_counter()
+    prediction = model(request.features)  # low-latency inference path
+    latency_ms = (time.perf_counter() - start) * 1000
+
+    # Serving concern: return metadata for observability and safe rollouts.
+    return {
+        "prediction": prediction,
+        "model_version": version,
+        "latency_ms": round(latency_ms, 3),
+    }
+```
+
+**How this maps to the split:**
+- The `/predict` and `/health` endpoints are serving concerns used by routers and orchestrators like Kubernetes [3].
+- `MODEL_VERSION` is a deployment-time configuration knob, not inference logic.
+- Version-aware responses make canaries and rollbacks observable, which mirrors the control Netflix needed at scale [1].
+- In production, the lambda "models" would be replaced by artifacts loaded from a registry (e.g., MLflow) and served via frameworks like TensorFlow Serving, TorchServe, or BentoML [5][6][7][8].
+
+## Lessons Learned — What to do differently tomorrow
+
+Pulling the thread back to the opening: Netflix didn't just "deploy models." It built a serving system that could route, isolate, and roll back at massive scale [1]. That is the mindset shift.
+
+**Actionable takeaways:**
+- **Name the boundary:** Document which team owns deployment (release safety) vs serving (runtime behavior) [2].
+- **Design for rollback first:** Make model versioning and traffic splitting first-class, not afterthoughts [1].
+- **Measure what users feel:** Track p99 latency, error rate, and saturation alongside model quality.
+- **Load-test the runtime:** Benchmark queueing and contention; network is often not the main villain [1].
+- **Separate configs from code:** Use deploy-time env/config for defaults, runtime routing for experiments.
+
+💡 **Pro tip:** If you can't answer "How do you roll back 5% of traffic in under a minute?" you have deployment, but you don't yet have serving maturity. Sound familiar?
+
+---
+
+## Deployment-to-Serving Flow
+
+```mermaid
+flowchart LR
+    A[Train & Register Model] --> B[CI/CD Build & Test]
+    B --> C[Deploy to Cluster]
+    C --> D[Model Server Loads Version]
+    D --> E{Traffic Router}
+    E -->|Canary 5%| F[Model v2]
+    E -->|Stable 95%| G[Model v1]
+    F --> H[Metrics: p99, QPS, Errors]
+    G --> H
+    H -->|Regression| I[Instant Rollback]
+    H -->|Healthy| J[Gradual Rollout]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Explain the key differences between model serving and model deployment in ML systems, including specific technologies, scaling considerations, and real-world implementation patterns?
+
+**A:** Deployment encompasses CI/CD pipelines, infrastructure setup, and monitoring using tools like Kubernetes, MLflow, and SageMaker. Serving focuses on runtime inference APIs with frameworks like TensorFlow Serving, TorchServe, or BentoML, handling request routing, model versioning, and autoscaling. Key trade-offs include latency vs throughput, batch vs real-time inference, and cold start optimization.
+
+</details>
+
+## Conclusion
+
+The next time a model is "in production," ask two separate questions: Was it deployed safely, and is it being served well? Separate the pipeline from the runtime, make versioned routing and rollback non-negotiable, and measure p99 latency where users actually feel it. Do that, and the gap between a working model and a trustworthy product gets a lot smaller.
+
+---
+
+## References
+
+1. [Netflix incident report](https://netflixtechblog.com/state-of-routing-in-model-serving-16e22fe18741) — article
+2. [MLOps - Wikipedia](https://en.wikipedia.org/wiki/MLOps) — documentation
+3. [Kubernetes Deployments](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/) — documentation
+4. [Deploy models for inference - Amazon SageMaker](https://docs.aws.amazon.com/sagemaker/latest/dg/how-it-works-deployment.html) — documentation
+5. [TensorFlow Serving](https://github.com/tensorflow/serving) — documentation
+6. [TorchServe](https://github.com/pytorch/serve) — documentation
+7. [BentoML](https://github.com/bentoml/BentoML) — documentation
+8. [MLflow](https://github.com/mlflow/mlflow) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
