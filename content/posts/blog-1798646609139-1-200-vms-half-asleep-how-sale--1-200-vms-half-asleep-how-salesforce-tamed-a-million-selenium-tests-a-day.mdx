@@ -1,0 +1,292 @@
+---
+id: blog-1798646609139-1-200-vms-half-asleep-how-sale
+title: "1,200 VMs, Half Asleep: How Salesforce Tamed a Million Selenium Tests a Day"
+slug: 1-200-vms-half-asleep-how-salesforce-tamed-a-million-selenium-tests-a-day
+date: "2026-12-30"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "How Salesforce scaled from 1,200 idle VMs to ~1M daily Selenium runs, and how to design a 10,000-session Kubernetes grid with zero memory leaks at 99.9% uptime."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Salesforce incident report
+    url: "https://confpad.io/conferences/selenium-conference-2013/the-selenium-infrastructure"
+    type: article
+  - title: Selenium (software) — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Selenium_(software)"
+    type: documentation
+  - title: SeleniumHQ/selenium — GitHub
+    url: "https://github.com/SeleniumHQ/selenium"
+    type: documentation
+  - title: StatefulSets — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+  - title: Horizontal Pod Autoscaling — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/"
+    type: documentation
+  - title: "Configure Liveness, Readiness and Startup Probes — Kubernetes Documentation"
+    url: "https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/"
+    type: documentation
+  - title: Configure a Pod Disruption Budget — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/tasks/run-application/configure-pdb/"
+    type: documentation
+  - title: Redis — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Redis"
+    type: documentation
+  - title: Circuit breaker design pattern — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: documentation
+  - title: prometheus/prometheus — GitHub
+    url: "https://github.com/prometheus/prometheus"
+    type: documentation
+  - title: Perform a Rolling Update — Kubernetes Documentation
+    url: "https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+By 2013, Salesforce was executing roughly 13.6 million tests a day, and about 1 million of those launched a real browser through Selenium [1]. Behind them sat a static farm of roughly 1,200 VMs running at only ~50% utilization, while flaky tests and environment drift still turned release days into a coin flip [1]. That is the quiet irony of browser testing: teams buy capacity for the worst hour, then pay for idle machines the other twenty-three. So how does a team reach 10,000 concurrent sessions at 99.9% uptime without inheriting a memory leak that only shows up on Friday afternoon?
+
+---
+
+> ### Real-World Case — Salesforce
+>
+> By 2013, Salesforce's CI ran ~13.6 million test executions per day, including ~1 million Selenium browser tests (75,000 distinct tests across 52 auto-builds with up to 70 parallel sub-runs). Their static Selenium farm of ~1,200 VMs sat at only ~50% utilization, driving up cost while still suffering from flaky tests and environment drift.
+>
+> | | |
+> |---|---|
+> | **Challenge** | How to run massive, parallel browser-test workloads reliably without wasting a huge always-on VM pool—while handling test flakiness, environment inconsistency, and bursty demand across infrastructure. |
+> | **Solution** | They rejected a traditional always-on Selenium Grid and built the 'Salesforce Dynamic Grid': on-demand testbed provisioning/destruction using Selenium with JClouds across EC2/OpenStack, Perforce-triggered autotest runs, identical ephemeral environments, automatic reruns/bug filing for flappers, and cloud-capacity shifting to absorb bursts. |
+> | **Outcome** | Moved from a 1,200-VM static pool at ~50% utilization to on-demand provisioning for ~1M Selenium runs/day (within 13.6M total daily test executions), improving utilization and determinism while enabling burst scalability and reducing flake-driven noise through automated reruns/triage. |
+> | **Lesson** | At CI scale, browser-grid reliability is an infrastructure lifecycle problem: ephemeral, on-demand nodes with consistent environments beat oversized static grids for cost, uptime, and flaky-test control. |
+
+---
+
+## Hook — The deploy looked fine. Then the queue started growing.
+
+Picture a Tuesday afternoon release. One build fans out into 70 parallel sub-runs, each demanding a fresh browser, and the hub keeps handing out sessions until the last node exhales its final gigabyte of RAM. Nothing is technically broken — no kernel panic, no dead hub — just a slow, suffocating pileup of timeouts that looks suspiciously like flaky tests. Many developers blame the test suite at this point, but the suite is usually the messenger, not the murderer. Browser processes leak memory, stale temporary profiles pile up, and a node that dies mid-session leaves an orphaned lease hanging in the hub like a ghost tenant. Consequently, the real question is not "why are these tests flaky?" but "who owns the lifecycle of every session from cradle to grave?"
+
+💡 Insight: A flaky test and a dying browser node paint the exact same red X in CI. Without session-level telemetry, teams spend weeks "fixing" tests that were never broken.
+
+## Problem — Static capacity is a bet that demand stays flat
+
+Building on that mystery, the core challenge is not browser automation itself. Selenium's hub-node pattern is mature and well documented [2][3]; the hard part is elasticity with guarantees. A fixed VM pool forces you to provision for the peak, which means paying for half-empty machines during the trough, while still having no graceful answer when an unexpected burst arrives.
+
+The stakes get sharper at scale. At 10,000 concurrent sessions and roughly 50 sessions per node, you need at least 200 browser nodes. Give each pod 2GB of RAM and 1 CPU, and that is 400GB of baseline memory plus a 30% buffer — 520GB across the cluster — before a single extra build starts. Meanwhile, a 99.9% uptime target allows only about 8.76 hours of downtime per year, so a single noisy neighbor or leaked Chrome process is not a minor annoyance; it is an availability budget being spent in real time.
+
+Here is what you need to know about the four failure modes that quietly wreck static grids:
+
+- **Session leaks:** a crashed worker never returns its browser, so the hub believes capacity is occupied until a timeout finally fires.
+- **Memory creep:** long-lived browser processes and stale Docker volumes accumulate until pods get OOM-killed mid-test.
+- **Environment drift:** hand-maintained VMs slowly diverge in browser versions, fonts, and drivers, producing failures that reproduce on nobody's laptop.
+- **Node failure:** a dead node in the middle of a run turns one infrastructure hiccup into dozens of misleading test failures.
+
+⚠️ Watch Out: The most expensive bug in a Selenium grid is rarely the one that crashes the hub. It is the slow leak that makes tests fail randomly, because random failures destroy trust in the entire pipeline.
+
+## Real-World Case — Salesforce
+
+This is not a thought experiment. By 2013, Salesforce's continuous integration system was running approximately 13.6 million test executions per day, including around 1 million Selenium browser tests drawn from 75,000 distinct tests across 52 auto-builds with up to 70 parallel sub-runs each [1]. Supporting that load meant maintaining a static Selenium farm of ~1,200 VMs that sat at only ~50% utilization — a huge bill for hardware that was idle half the time, and still not deterministic enough to keep flaky-test noise out of releases [1].
+
+The struggle was classic: provisioning for burst demand with a fixed fleet means overbuying permanently and under-serving during spikes. Instead of adding more permanent VMs, the team moved toward on-demand provisioning, pairing it with automated reruns and triage so that infrastructure failures were separated from genuine product regressions [1]. Utilization climbed, environment drift shrank because browsers came from reproducible images, and burst scalability stopped requiring a hardware purchase order.
+
+Therefore, the Salesforce story is really two lessons in one. First, elasticity is an economic win, not just a performance win. Second, determinism is a feature you have to engineer — automated reruns only help when the underlying grid can tell a flaky session from a broken test. But here is the twist: on-demand provisioning is only safe if you can guarantee that every session is tracked, expired, and cleaned up automatically. That leads directly to the architecture.
+
+## Deep Dive — Elasticity, leases, and the art of failing gracefully
+
+To make that guarantee real, start with the control plane. A Kubernetes StatefulSet gives each hub a stable identity and orderly deployment across multiple availability zones [4], which matters when a router needs to remember which nodes belong to which region. On top of it, a Horizontal Pod Autoscaler watches queue depth rather than raw CPU [5], because a browser grid gets congested waiting for sessions long before pods saturate their limits. Regional load balancing then keeps P99 session initiation under 2 seconds by routing traffic to the nearest healthy pool.
+
+Next, treat session state as a lease, not a long-lived connection. A Redis cluster with TTL-based expiration and connection pooling becomes the single source of truth for who owns which browser [8]. When a worker dies, the key expires on its own; no cleanup daemon has to guess. Add periodic scans every five minutes for keys missing a TTL, plus init containers that sweep stale Docker volumes and temp profiles before a node accepts work. Prometheus scrapes pod memory and session duration metrics [10], Grafana exposes the trends, and alerts fire at 80% memory so rolling restarts happen on your schedule instead of the OOM killer's.
+
+For fault isolation, layer three mechanisms:
+
+- **Health checks:** an HTTP /status probe every 10 seconds, with removal after 3 consecutive failures [6].
+- **Circuit breakers:** isolating a misbehaving node for a 30-second recovery window so one bad browser cannot poison the queue [9].
+- **Scheduling guards:** Pod Disruption Budgets that preserve at least 85% capacity during voluntary disruptions [7], weighted round-robin routing by capacity and response time, leader election to prevent split-brain across data centers, and canary deployments with traffic splitting for new node images [11].
+
+Here is the real tradeoff, laid out plainly:
+
+| Dimension | Static VM Farm | Elastic Kubernetes Grid |
+| --- | --- | --- |
+| Capacity cost | Pays for peak 24/7 | Pays for demand, ~50% less idle waste [1] |
+| Burst response | Minutes to hours (new VMs) | Seconds to minutes (HPA on queue depth) [5] |
+| Environment drift | High — hand-patched images | Low — immutable rolling updates [11] |
+| Failure recovery | Manual or slow reaping | Probes, TTL leases, circuit breakers [6][8][9] |
+| Operational complexity | Low | High — needs metrics and guardrails |
+
+🔥 Hot Take: Redis TTL is the most underrated line in the whole design. Teams build elaborate cleanup orchestration and forget that an expire-at-write lease solves the crash case for free.
+
+When would you actually use this? Not for twenty smoke tests on a single runner. This architecture earns its keep when concurrent sessions outgrow a fixed pool, when releases fan out across dozens of parallel sub-runs, and when browser failures are starting to look indistinguishable from product bugs.
+
+🎯 Key Point: Elasticity without lifecycle management is just faster failure. Every node must be replaceable, and every session must have an owner and an expiry.
+
+## Workflow — Following a session from click to cleanup
+
+Now that the pieces make sense, watch how they compose into a single journey. The flowchart below traces a test request from CI through the grid router, the TTL-backed session store, the circuit breaker, the autoscaled browser pools across three availability zones, and finally the cleanup sidecar and metrics loop that feeds scaling decisions.
+
+1. **Ingress:** CI emits a session request; a regional load balancer picks the nearest hub router.
+2. **Lease creation:** the router writes a session key with a TTL into Redis before any browser starts [8].
+3. **Health gate:** the circuit breaker checks recent /status probes; healthy nodes join the candidate pool, while failing ones sit in a 30-second quarantine [6][9].
+4. **Assignment:** weighted round-robin picks a node by capacity and response time, and the browser container starts inside a pod limited to 2GB RAM and 1 CPU.
+5. **Lifecycle and cleanup:** on completion or expiry, the lease is deleted and a cleanup sidecar removes stale volumes and profiles.
+6. **Feedback loop:** Prometheus scrapes memory and session duration [10]; Grafana alerts trigger weekly rolling restarts [11], while the HPA scales node pools on queue depth [5] and Pod Disruption Budgets protect the 85% floor [7].
+
+💡 Insight: Notice that the diagram has no "wait for cleanup script" step on the crash path. Expiry is built into the write itself, which is why the system degrades gracefully instead of accumulating ghosts.
+
+## Code Example — A TTL-backed session manager with a circuit breaker
+
+Architecture diagrams look tidy; production leaks are not. The snippet below tackles the exact failure described in the Problem section — orphaned sessions and zombie nodes — using a Redis lease with automatic expiration plus a small circuit breaker around /status probes. It is illustrative Python you can adapt with `pip install redis requests` and a reachable Redis instance.
+
+```python
+import os
+import time
+import uuid
+import redis
+import requests
+
+REDIS_URL = os.getenv("REDIS_URL", "redis://redis-grid:6379/0")
+SESSION_TTL = int(os.getenv("SESSION_TTL", "300"))  # seconds before auto-expiry
+FAILURE_THRESHOLD = 3
+RECOVERY_WINDOW = 30  # quarantine seconds for an isolated node
+
+# One pooled client avoids a TCP handshake on every session lookup [8]
+pool = redis.ConnectionPool.from_url(REDIS_URL, max_connections=200)
+store = redis.Redis(connection_pool=pool)
+
+class CircuitOpen(Exception):
+    """Raised when consecutive probe failures isolate a node [9]."""
+
+class NodePool:
+    def __init__(self, nodes):
+        self.failures = {node: 0 for node in nodes}
+        self.quarantined_until = {node: 0.0 for node in nodes}
+
+    def probe(self, node):
+        now = time.time()
+        if now < self.quarantined_until[node]:
+            raise CircuitOpen(f"{node} is isolated for recovery")
+        try:
+            resp = requests.get(f"http://{node}/status", timeout=2)
+            healthy = resp.status_code == 200 and resp.json().get("ready")
+        except (requests.RequestException, ValueError):
+            healthy = False
+        # Three consecutive failures trip the breaker for 30 seconds [6][9]
+        self.failures[node] = self.failures[node] + 1 if not healthy else 0
+        if self.failures[node] >= FAILURE_THRESHOLD:
+            self.quarantined_until[node] = now + RECOVERY_WINDOW
+            raise CircuitOpen(f"{node} quarantined")
+        return healthy
+
+def acquire_session(pool, queue_depth=1):
+    """Lease a healthy node with an expiry that survives worker crashes."""
+    for node in pool.failures:
+        try:
+            if not pool.probe(node):
+                continue
+        except CircuitOpen:
+            continue
+        session_id = str(uuid.uuid4())
+        # SET with EX guarantees cleanup even if the calling process dies
+        store.set(f"session:{session_id}", node, ex=SESSION_TTL)
+        store.incrby("grid:queue_depth", -queue_depth)
+        store.incr("grid:active_sessions")
+        return session_id, node
+    raise RuntimeError("No healthy browser nodes available")
+
+def release_session(session_id):
+    """Explicitly end a session and free its bookkeeping counters."""
+    store.delete(f"session:{session_id}")
+    store.decr("grid:active_sessions")
+
+def sweep_expired_sessions():
+    """Safety net for keys written without a TTL; run on a 5-minute loop."""
+    removed = 0
+    for key in store.scan_iter(match="session:*", count=500):
+        if store.ttl(key) == -1:  # -1 means no expiration was set
+            store.delete(key)
+            removed += 1
+    return removed
+```
+
+Walking through it step by step: `ConnectionPool.from_url` bounds Redis connections so 200 concurrent callers do not open 200 sockets; `NodePool.probe` polls `/status` with a 2-second timeout and counts consecutive failures, quarantining a node for 30 seconds once the threshold hits three [6][9]. `acquire_session` is the heart of the design — `store.set(..., ex=SESSION_TTL)` writes the lease and its expiry in one atomic operation, so a crashed worker cannot strand capacity. `release_session` handles the happy path, while `sweep_expired_sessions` is the periodic sweep for keys accidentally written without a TTL. In production, pair this with a cleanup sidecar that removes stale browser volumes and Prometheus gauges for active sessions and quarantine events [10].
+
+## Lessons Learned — Battle scars worth keeping
+
+Looking back at the journey from a half-idle 1,200-VM farm to a 10,000-session elastic grid, a few hard-won patterns stand out. These are the battle scars that show up after the first real outage, not in the design doc:
+
+- **Lease before you launch:** write the TTL key before starting the browser, never after. The reverse order creates a tiny window where a crash leaks capacity forever.
+- **Scale on queue depth, not CPU:** browsers wait on sessions, so CPU looks deceptively calm right before the timeouts begin [5].
+- **Quarantine, do not delete:** a circuit breaker with a 30-second recovery window [9] lets transient hiccups self-heal without a human waking up.
+- **Restart on a schedule:** weekly rolling restarts [11] turn slow memory creep into a non-event instead of a Friday incident.
+- **Protect the floor:** Pod Disruption Budgets [7] stop routine maintenance from tipping a busy cluster over the 99.9% line.
+- **Separate flake from failure:** automated reruns and triage, the very tools Salesforce leaned on [1], only work when session telemetry is trustworthy.
+
+⚠️ Watch Out: Setting the TTL too short kills legitimate long-running tests; setting it too long reintroduces ghost sessions. Measure your P99 test duration first, then add a generous buffer and alert on lease expirations.
+
+So what should you do differently tomorrow? Instrument session start, end, and expiry before adding a single node of autoscaling. Then run one burst test that deliberately kills nodes mid-session and verify the lease disappears on its own. If your grid survives that without a manual cleanup, you have earned the right to scale it.
+
+🎯 Key Point: The memorable insight to share with your team is simple — treat every browser session as a lease with an expiration date, not a connection you hope gets closed. Salesforce's move from 1,200 static VMs to on-demand provisioning worked precisely because capacity became disposable [1].
+
+---
+
+## Scalable Selenium Grid Architecture
+
+```mermaid
+flowchart TD
+    CI["CI Pipelines: 13.6M daily executions"] --> LB["Regional Load Balancer"]
+    LB --> Hub["Grid Hub Router: StatefulSet"]
+    Hub --> Redis[("Redis Cluster: TTL Session Store")]
+    Hub --> Breaker{"Circuit Breaker: 3 failed probes"}
+    Breaker -- healthy --> PoolA["Browser Node Pool: AZ-a"]
+    Breaker -- healthy --> PoolB["Browser Node Pool: AZ-b"]
+    Breaker -- healthy --> PoolC["Browser Node Pool: AZ-c"]
+    Breaker -- isolated --> Quarantine["30s Recovery Window"]
+    Quarantine -- recovered --> PoolA
+    PoolA --> Sidecar["Cleanup Sidecar: stale volumes and profiles"]
+    PoolB --> Sidecar
+    PoolC --> Sidecar
+    Sidecar --> Metrics["Prometheus + Grafana: memory and session metrics"]
+    Metrics --> HPA["HPA: scale on queue depth"]
+    HPA --> PoolA
+    HPA --> PoolB
+    HPA --> PoolC
+    Redis --> Sweep["5-min TTL Expiry Scan"]
+    Sweep --> Redis
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+Remember the 1,200 VMs sitting half asleep in Salesforce's 2013 CI farm [1]? The fix was never about buying more browsers — it was about making capacity disposable and every session accountable. The journey ran from static overprovisioning and mysterious flakes, through on-demand provisioning and TTL-backed leases, to a grid that scales on queue depth, isolates sick nodes, cleans up after itself, and holds 99.9% uptime at 10,000 concurrent sessions. Start small tomorrow: add session lifecycle metrics, put an expiry on every lease, and deliberately kill a node in a staging burst test. Once your grid passes that test without a human in the loop, you can scale it with confidence — and sleep through the deploy.
+
+---
+
+## References
+
+1. [Salesforce incident report](https://confpad.io/conferences/selenium-conference-2013/the-selenium-infrastructure) — article
+2. [Selenium (software) — Wikipedia](https://en.wikipedia.org/wiki/Selenium_(software)) — documentation
+3. [SeleniumHQ/selenium — GitHub](https://github.com/SeleniumHQ/selenium) — documentation
+4. [StatefulSets — Kubernetes Documentation](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+5. [Horizontal Pod Autoscaling — Kubernetes Documentation](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/) — documentation
+6. [Configure Liveness, Readiness and Startup Probes — Kubernetes Documentation](https://kubernetes.io/docs/tasks/configure-pod-container/configure-liveness-readiness-startup-probes/) — documentation
+7. [Configure a Pod Disruption Budget — Kubernetes Documentation](https://kubernetes.io/docs/tasks/run-application/configure-pdb/) — documentation
+8. [Redis — Wikipedia](https://en.wikipedia.org/wiki/Redis) — documentation
+9. [Circuit breaker design pattern — Wikipedia](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — documentation
+10. [prometheus/prometheus — GitHub](https://github.com/prometheus/prometheus) — documentation
+11. [Perform a Rolling Update — Kubernetes Documentation](https://kubernetes.io/docs/tutorials/kubernetes-basics/update/update-intro/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
