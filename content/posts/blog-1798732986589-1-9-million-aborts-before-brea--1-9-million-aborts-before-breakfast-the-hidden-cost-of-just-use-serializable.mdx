@@ -1,0 +1,241 @@
+---
+id: blog-1798732986589-1-9-million-aborts-before-brea
+title: "1.9 Million Aborts Before Breakfast: The Hidden Cost of 'Just Use SERIALIZABLE'"
+slug: 1-9-million-aborts-before-breakfast-the-hidden-cost-of-just-use-serializable
+date: "2026-12-31"
+author: "Satishkumar Dhule"
+channel: database
+category: database
+difficulty: intermediate
+tags: ["acid", "isolation-levels", "mvcc"]
+description: Nirvana Insurance hit 1.9M PostgreSQL aborts on 1M requests. Learn how SSI predicate locks cause booking failures and how to design safe transactions.
+question: "You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?"
+sources:
+  - title: Nirvana Insurance incident report
+    url: "https://www.nirvanatech.com/blog/investigating-serialization-anomalies-in-postgresql"
+    type: article
+  - title: Serializable Snapshot Isolation in PostgreSQL — Dan R. K. Ports and Kevin Grittner
+    url: "https://arxiv.org/abs/1208.4179"
+    type: paper
+  - title: Isolation (database systems) — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Isolation_(database_systems)"
+    type: documentation
+  - title: Multiversion concurrency control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Multiversion_concurrency_control"
+    type: documentation
+  - title: Optimistic concurrency control — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Optimistic_concurrency_control"
+    type: documentation
+  - title: Serializability — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Serializability"
+    type: documentation
+  - title: PostgreSQL official source repository — GitHub
+    url: "https://github.com/postgres/postgres"
+    type: documentation
+  - title: Two-phase locking — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Two-phase_locking"
+    type: documentation
+  - title: "Amazon RDS PostgreSQL: Working with PostgreSQL parameters — AWS Documentation"
+    url: "https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Settings.html"
+    type: documentation
+  - title: Database transaction — Wikipedia
+    url: "https://en.wikipedia.org/wiki/Database_transaction"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| intermediate | database | acid, isolation-levels, mvcc |
+
+On the first production day after Nirvana Insurance shipped a high-volume PostgreSQL allocation service running at SERIALIZABLE isolation, the system handled over 1M requests and produced 1.9M serialization errors — nearly two aborts per request, with about 1,000 transactions failing outright after exhausting 30+ retries [1]. The invariant the team was protecting should sound familiar to anyone who has designed an Airbnb-style booking flow: a usage counter that must always equal the sum of individual allocations, exactly like a listing's calendar that must never hold two overlapping reservations. Many developers reach for SERIALIZABLE plus an optimistic retry loop, ship it, and sleep soundly. Nirvana's journey from 1.9M failures to zero shows why that reflexive choice is often the opening act of the incident, not the fix [1].
+
+---
+
+> ### Real-World Case — Nirvana Insurance
+>
+> Nirvana's high-volume PostgreSQL service allocated capacity against shared resources, requiring each transaction to insert/update an allocation row while keeping a `resources` usage counter equal to the sum of all allocations—the same over-allocation invariant as double booking a listing or seat. To protect that invariant they ran every allocation transaction at SERIALIZABLE with an exponential-backoff retry loop of up to 30 attempts.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Prevent concurrent allocations from corrupting the capacity invariant while keeping the service available under heavy load. Standard advice says SERIALIZABLE plus retries guarantees correctness, but in production the abort rate made bounded retries fail and amplified load on the database. |
+> | **Solution** | They inspected `pg_locks` and found PostgreSQL's Serializable Snapshot Isolation places SIRead predicate locks on every row a query scans, not just rows it returns. When the planner chose a SeqScan on the tiny ~10-row `resources` table, the predicate lock covered the whole table, so nearly every concurrent transaction conflicted. They first added a singleton in-memory mutex and cut retries from 30 to 10, confirmed the planner hypothesis by padding `resources` in production with fluff rows to force index scans (aborts fell to 0.001%), then proved that because every row they read is also updated, downgrading from SERIALIZABLE to REPEATABLE READ preserves the same serializability guarantees while avoiding SIRead locks entirely. |
+> | **Outcome** | On the first production day, over 1M requests generated 1.9M serialization errors—nearly two aborts per request—and about 1,000 transactions failed outright after exhausting 30+ retries. Reducing retries to 10 still left a <2% abort rate that killed 100+ requests. Forcing index scans dropped failures to 0.001%; after the final downgrade to REPEATABLE READ, the system has had zero serialization failures. |
+> | **Lesson** | SERIALIZABLE on MVCC PostgreSQL is enforced by SSI predicate locks on scanned rows, so small tables and sequential scans can create table-wide false conflicts that no retry budget can fix. Reason about the actual invariant—make read rows also be written and use REPEATABLE READ where provably equivalent, or pin the invariant with a database constraint—instead of treating the highest isolation level plus retries as a free correctness switch. |
+
+---
+
+## Hook — 1.9M errors, 1M requests, one innocent retry loop
+
+That first production day sets the tone for the entire story. The query had passed stress tests, the retry block had exponential backoff, and the isolation level was the strictest PostgreSQL offers [1]. Then real traffic arrived and the error counter climbed to almost twice the request count, which means the average request was being aborted and replayed at least once. Picture the on-call thread: dashboards glowing red, lock contention spiking, and every 'just add more retries' suggestion making the database work harder instead of faster.
+
+🔥 Hot Take: A transaction that aborts and re-runs three times does not cost three times the work; it costs three times the writes, three times the predicate-lock traffic, and a latency tail that quietly melts your p99. For a booking system, that tail is the difference between a guest getting a confirmation and a guest watching a spinner while someone else takes the cabin.
+
+Here is the unsettling part: PostgreSQL's SERIALIZABLE mode is designed to abort transactions when it cannot prove they are serializable, and it is allowed to be wrong in the conservative direction [2]. So the real question is not 'how many retries are enough?' but 'why is the database so suspicious of this query in the first place?'
+
+## Problem — Two guests, one listing, and a counter that lies
+
+Building on that failure, swap resource allocations for vacation rentals and the shape of the bug is identical. Guest A and Guest B both read that a listing has one open weekend, both pass application-level validation, and both insert a booking. Nothing overwrote anything, yet the calendar now holds two reservations for the same bed. In ACID terms, each transaction looked valid on its own, but their interleaving violated serializability — the gold standard that says concurrent transactions must behave as if they ran one after another [3] [6].
+
+The subtle villain is the check-then-act gap. A read of availability under a snapshot says nothing about what another transaction might insert before your write commits, a classic write-skew / phantom-read hazard that weaker isolation levels tolerate by design [10]. Optimistic concurrency control handles this by letting transactions run freely and validating at commit time, usually with a version column that forces one loser to retry [5]. Pessimistic concurrency control instead grabs a lock up front, assuming conflict is likely and making the second guest wait [8].
+
+⚠️ Watch Out: Application-level validation alone is a seat belt, not a crash cage. Under load, two requests can pass the same validation in the same millisecond, so the database — not the service layer — has to be the final arbiter of the invariant.
+
+| Strategy | What it guarantees | Where it hurts |
+| --- | --- | --- |
+| READ COMMITTED + app check | Fast, simple reads | Double bookings under concurrency |
+| REPEATABLE READ (MVCC) | Consistent snapshot per transaction | Write skew on disjoint rows [4] |
+| SERIALIZABLE (SSI) | True serializable execution | Aborts and predicate-lock contention [2] |
+| Row locks (`SELECT ... FOR UPDATE`) | Deterministic serialization per row | Queueing on hot listings |
+
+So if SERIALIZABLE is the only level that guarantees correctness out of the box, why did a team using it correctly still generate 1.9M aborts? That is where the story gets interesting.
+
+## Real-World Case — Nirvana Insurance
+
+This is not a thought experiment. In January 2024, Nirvana Insurance published a post-mortem of exactly this invariant in a high-volume PostgreSQL service [1]. Every allocation transaction had to insert or update a row in an `allocations` table while keeping a `resources` usage counter equal to the sum of those allocations — the same accounting that keeps a listing's booked nights equal to the sum of its reservations. To protect it, the team ran every allocation transaction at SERIALIZABLE inside a retry loop with exponential backoff and up to 30 attempts.
+
+The first production day produced over 1M requests and 1.9M serialization errors, with roughly 1,000 transactions failing after burning through all 30+ retries [1]. An in-memory mutex over the singleton service tamed the first wave, and cutting retries from 30 to 10 dropped the abort rate below 2% — still enough to kill more than 100 requests.
+
+Then came the plot twist. Digging into `pg_locks`, the team found PostgreSQL's *SIRead* predicate locks: markers that track rows scanned, not just rows returned, so the SSI machinery can detect dangerous read/write dependency cycles [1] [2]. On tiny tables the planner frequently chose a sequential scan, which widened a predicate lock to the entire table and made conflicts almost inevitable. When the allocations table grew past 10M rows, index scans narrowed those markers to index pages, but the ~10-row `resources` table kept flip-flopping between sequential and index scans.
+
+| Anomaly | What the team observed | Fix attempted | Result |
+| --- | --- | --- | --- |
+| 1 | 1.9M errors on 1M requests; ~1,000 exhausted retries | Singleton in-memory mutex | First wave contained [1] |
+| 2 | <2% abort rate; 100+ requests still dead | Moved `SELECT` outside the transaction | Worked locally, changed nothing in prod [1] |
+| 3 | Planner chose SeqScan on small tables | Forced index scans | Failures fell to 0.001% [1] |
+| Final | Residual aborts from SSI false positives | Downgraded to REPEATABLE READ | Zero serialization failures since [1] |
+
+💡 Insight: The downgrade was safe only because every row read by those transactions was also written, so no unpromoted *SIRead* markers survived to create phantom conflicts. Correctness came from understanding the mechanism, not from cranking the isolation dial to maximum.
+
+## Deep Dive — Predicate locks, false positives, and the SSI bargain
+
+However, the most counterintuitive lesson from Nirvana's debugging trail is that PostgreSQL's SERIALIZABLE is not lock-based serializability at all. It is Serializable Snapshot Isolation: MVCC gives every transaction a consistent snapshot, and SSI layers on dependency tracking to detect cycles among concurrent transactions [2] [4]. Finding a true cycle is expensive, so PostgreSQL watches for a *necessary but not sufficient* condition — which means it sometimes aborts perfectly serializable transactions. The paper behind the implementation calls this an intentional trade-off: false positives hurt throughput, never correctness [2].
+
+Specifically, those extra checks are *SIRead* locks taken on everything a query had to scan to produce its result, not just the rows it returned [1]. A sequential scan over a ten-row table marks the whole table; an index scan on a missing key marks an index page; a tiny allocation lookup can therefore conflict with an unrelated insert on the other side of the building. Moreover, a read-only transaction at SERIALIZABLE can still be aborted for a genuine anomaly, because its reads are not considered serialized until commit [1].
+
+So when would you actually reach for each tool?
+
+- **Use SERIALIZABLE** when transactions read broad sets and write across many tables, and retry volume stays low — for example, reporting-style invariants or low-concurrency financial jobs [3].
+- **Use REPEATABLE READ plus explicit row locks** when conflicts are concentrated on a known hot row, like one listing's availability calendar or one resource's counter [1] [4].
+- **Use optimistic version columns** when conflicts are rare and cheap to retry, such as user profile edits or inventory counters with light contention [5].
+- **Add a database constraint as a backstop**, so a logic bug cannot silently create an overlap even if application coordination fails [7].
+
+| Question | SERIALIZABLE | REPEATABLE READ + `FOR UPDATE` |
+| --- | --- | --- |
+| Protects unseen phantoms? | Yes, via predicate locks [2] | No, unless you lock the parent row |
+| Abort rate under hot-row contention | High, with false positives [1] | Low; writers queue instead of abort |
+| Debuggability | Opaque planner-dependent behavior | Explicit, visible lock order [8] |
+| Best fit | Complex multi-table invariants | Single-resource capacity invariants |
+
+🎯 Key Point: The planner is part of your concurrency control. The same query can behave completely differently on a 10-row test table and a 10M-row production table, which is precisely why Nirvana's local fix looked brilliant and changed nothing in production [1].
+
+## Workflow — From double-click to confirmed reservation
+
+This leads to a concrete question: what does a booking transaction look like once those lessons are applied? The flowchart below traces the path from a guest's request to a committed reservation, including the retry branch that keeps hot listings from turning into 500s.
+
+```mermaid
+flowchart TD
+    REQ[Guest submits booking request] --> VAL[Validate dates and inputs]
+    VAL --> ADV[Acquire per-listing advisory lock]
+    ADV --> BEGIN[BEGIN REPEATABLE READ]
+    BEGIN --> LOCK[SELECT listing FOR UPDATE]
+    LOCK --> CHECK{Overlapping confirmed booking exists?}
+    CHECK -->|Yes| CONFLICT[Return 409 Conflict]
+    CHECK -->|No| INSERT[INSERT booking row]
+    INSERT --> UPDATE[UPDATE listing allocation counter]
+    UPDATE --> COMMIT[COMMIT and invalidate availability cache]
+    COMMIT --> OK[Return 201 Confirmed]
+    BEGIN -->|SQLSTATE 40001 or 40P01| RETRY[ROLLBACK and exponential backoff with jitter]
+    RETRY -->|Retries remaining| REQ
+    RETRY -->|Budget exhausted| BREAK[Circuit-break hot listing]
+```
+
+Step by step, the flow works like this:
+
+1. **Validate inputs before touching the database.** Cheap date checks reject nonsense requests before they consume a single lock.
+2. **Serialize per listing first.** A transaction-scoped advisory lock on the listing ID funnels concurrent requests for the same property through one door, so cold listings stay fully parallel [7].
+3. **Take an explicit row lock on the parent.** `SELECT ... FOR UPDATE` on the listings row guards both the calendar check and the capacity counter, turning a potential phantom problem into a deterministic queue [8].
+4. **Check overlaps, insert, and update the counter inside the same transaction.** Both writes commit atomically or neither does, preserving the sum-of-allocations invariant [10].
+5. **Retry only SQLSTATE 40001 and 40P01, with full-jitter backoff, and retry the entire transaction** — never just the last statement, because the decision was made from a stale snapshot [9].
+6. **Invalidate the availability cache after commit** and watch lock wait times for hot properties, circuit-breaking when a single listing saturates the pool.
+
+💡 Insight: Adding a PostgreSQL exclusion constraint on `(listing_id, tstzrange(check_in, check_out))` with `btree_gist` gives you a database-enforced safety net for overlaps, so even a missed application check cannot double-book a night [7].
+
+With the shape clear, the next step is turning it into code that a production team would actually deploy.
+
+## Code Example — A booking transaction that survives the rush
+
+Building on the workflow above, this Python implementation uses `psycopg2` with REPEATABLE READ, a per-listing advisory lock, an explicit row lock, and a bounded retry loop for serialization and deadlock errors. Tune `lock_timeout` and `statement_timeout` at the parameter level so a stuck booking cannot hold a hot listing hostage [9].
+
+The critical design choice is ordering: `SET TRANSACTION` runs first, the advisory lock serializes the listing, and `FOR UPDATE` protects the parent row before any availability decision is made. Notice that `BookingConflict` is raised on a genuine full listing, while `40001` and `40P01` are the only PostgreSQL errors eligible for retry.
+
+⚠️ Watch Out: Do not catch generic exceptions and retry blindly. A constraint violation or a bad connection should fail fast; retrying non-transient errors just amplifies an outage. Keep the retry budget small (5 to 10 attempts) and let full jitter break up synchronized retry storms [1] [9].
+
+After reading the code, ask yourself one question: which line enforces the invariant if two application replicas receive the same request at the exact same instant? The answer is the lock plus the atomic commit, not the Python `if` statement.
+
+## Lessons Learned — Battle scars worth keeping
+
+Consequently, the biggest takeaway from Nirvana's 1.9M-abort journey is that isolation levels are a performance decision as much as a correctness decision [1]. Here are the battle scars that transfer directly to any booking, ticketing, or allocation system:
+
+- **Measure aborts per request, not just error codes.** Nirvana's two-aborts-per-request ratio was the smoking gun that retries, not correctness, were dominating database load [1].
+- **Reproduce with production-shaped data.** Query planners pick different plans on 10 rows versus 10M rows, so a green local stress test proves very little about predicate-lock behavior [1].
+- **Treat the query planner as part of your concurrency design.** Small tables and broad scans widen *SIRead* markers under SERIALIZABLE; narrow, index-friendly lookups keep conflicts localized [1] [2].
+- **Prefer explicit locks on a known hot row over global optimism.** When contention is concentrated on one listing or one resource row, pessimistic locking avoids the abort-and-retry spiral entirely [8].
+- **Downgrade deliberately, not fearfully.** REPEATABLE READ is sufficient when every row you read is also written; understanding SSI is what makes that downgrade defensible rather than reckless [1] [2].
+- **Keep a schema-level backstop.** A unique or exclusion constraint protects the invariant when the application layer has a bad day [7].
+
+🔥 Hot Take: 'Set everything to SERIALIZABLE and retry' is the database equivalent of using a sledgehammer to hang a picture frame. It works until the wall is load-bearing, at which point the sledgehammer is the reason the wall came down.
+
+If this feels overwhelming, you are not alone — predicate locks confuse seasoned engineers, and PostgreSQL's own documentation warns that applications at this level must be prepared to retry [2]. Start with the invariant, identify the hot row, and let the access pattern choose the isolation level.
+
+---
+
+## Booking Transaction Flow
+
+```mermaid
+flowchart TD
+    REQ[Guest submits booking request] --> VAL[Validate dates and inputs]
+    VAL --> ADV[Acquire per-listing advisory lock]
+    ADV --> BEGIN[BEGIN REPEATABLE READ]
+    BEGIN --> LOCK[SELECT listing FOR UPDATE]
+    LOCK --> CHECK{Overlapping confirmed booking exists?}
+    CHECK -->|Yes| CONFLICT[Return 409 Conflict]
+    CHECK -->|No| INSERT[INSERT booking row]
+    INSERT --> UPDATE[UPDATE listing allocation counter]
+    UPDATE --> COMMIT[COMMIT and invalidate availability cache]
+    COMMIT --> OK[Return 201 Confirmed]
+    BEGIN -->|SQLSTATE 40001 or 40P01| RETRY[ROLLBACK and exponential backoff with jitter]
+    RETRY -->|Retries remaining| REQ
+    RETRY -->|Budget exhausted| BREAK[Circuit-break hot listing]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** You're building a booking system for Airbnb where multiple users can reserve the same property simultaneously. How would you design the transaction handling to prevent double bookings while maintaining high availability?
+
+**A:** Use SERIALIZABLE isolation with optimistic concurrency control. Implement row-level locks on property availability tables, use MVCC snapshot reads for checking availability, and apply application-level validation to ensure atomic booking operations.
+
+</details>
+
+## Conclusion
+
+Nirvana Insurance started with 1.9M serialization errors on 1M requests and ended at zero failures — not by adding retries, but by understanding why the database was rejecting work that was actually fine [1]. The same arc applies to your booking system: the double-booking problem is real, and the stakes are angry guests and corrupted calendars, but the fix starts with the invariant and the hot row rather than the strictest isolation level on the menu. Tomorrow, measure aborts per request, inspect your query plans on production-shaped data, lock the parent row explicitly, keep a constraint as a backstop, and reserve SERIALIZABLE for cases where you truly need broad multi-table guarantees. Leave your team with this one line: retries do not fix a false positive, they just make the database pay for the misunderstanding twice.
+
+---
+
+## References
+
+1. [Nirvana Insurance incident report](https://www.nirvanatech.com/blog/investigating-serialization-anomalies-in-postgresql) — article
+2. [Serializable Snapshot Isolation in PostgreSQL — Dan R. K. Ports and Kevin Grittner](https://arxiv.org/abs/1208.4179) — paper
+3. [Isolation (database systems) — Wikipedia](https://en.wikipedia.org/wiki/Isolation_(database_systems)) — documentation
+4. [Multiversion concurrency control — Wikipedia](https://en.wikipedia.org/wiki/Multiversion_concurrency_control) — documentation
+5. [Optimistic concurrency control — Wikipedia](https://en.wikipedia.org/wiki/Optimistic_concurrency_control) — documentation
+6. [Serializability — Wikipedia](https://en.wikipedia.org/wiki/Serializability) — documentation
+7. [PostgreSQL official source repository — GitHub](https://github.com/postgres/postgres) — documentation
+8. [Two-phase locking — Wikipedia](https://en.wikipedia.org/wiki/Two-phase_locking) — documentation
+9. [Amazon RDS PostgreSQL: Working with PostgreSQL parameters — AWS Documentation](https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/USER_PostgreSQL.Settings.html) — documentation
+10. [Database transaction — Wikipedia](https://en.wikipedia.org/wiki/Database_transaction) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)

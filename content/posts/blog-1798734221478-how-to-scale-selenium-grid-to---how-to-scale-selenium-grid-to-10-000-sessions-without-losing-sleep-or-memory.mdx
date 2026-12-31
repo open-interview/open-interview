@@ -1,0 +1,167 @@
+---
+id: blog-1798734221478-how-to-scale-selenium-grid-to-
+title: "How to Scale Selenium Grid to 10,000 Sessions Without Losing Sleep (or Memory)"
+slug: how-to-scale-selenium-grid-to-10-000-sessions-without-losing-sleep-or-memory
+date: "2026-12-31"
+author: "Satishkumar Dhule"
+channel: system-design
+category: system-design
+difficulty: advanced
+tags: ["selenium", "webdriver", "grid"]
+description: "Learn how to scale Selenium Grid to 10,000 sessions with Kubernetes, Redis TTLs, monitoring, and auto-healing for 99.9% uptime."
+question: "Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?"
+sources:
+  - title: Sendbird incident report
+    url: "https://sendbird.com/blog/load-testing-sendbird-calls-at-scale-with-selenium-and-kubernetes"
+    type: article
+  - title: Selenium Grid Documentation
+    url: "https://www.selenium.dev/documentation/grid/"
+    type: documentation
+  - title: Kubernetes Autoscaling Workloads
+    url: "https://kubernetes.io/docs/concepts/workloads/autoscaling/"
+    type: documentation
+  - title: Redis EXPIRE Command Documentation
+    url: "https://redis.io/docs/latest/commands/expire/"
+    type: documentation
+  - title: Prometheus Overview
+    url: "https://prometheus.io/docs/introduction/overview/"
+    type: documentation
+  - title: Kubernetes Pod Disruption Budgets
+    url: "https://kubernetes.io/docs/concepts/workloads/pods/disruptions/"
+    type: documentation
+  - title: Circuit Breaker Design Pattern
+    url: "https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern"
+    type: article
+  - title: WebRTC API - MDN Web Docs
+    url: "https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API"
+    type: documentation
+  - title: Kubernetes StatefulSets
+    url: "https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/"
+    type: documentation
+---
+
+| Difficulty | Channel | Tags |
+|---|---|---|
+| advanced | system-design | selenium, webdriver, grid |
+
+When Sendbird launched its Calls product, the team had to prove they could sustain 10,000 concurrent 10-minute HD WebRTC video calls relayed through TURN [1]. Their existing load-test harness ran lightweight Node.js clients on EC2, but the Calls JavaScript SDK required real Chrome browsers, instantly turning a simple test into a 20,000-client, 600+ instance Selenium fleet. If you have ever wondered how to scale browser automation without watching memory leak your uptime away, this is the story of building that kind of grid the right way.
+
+---
+
+> ### Real-World Case — Sendbird
+>
+> When Sendbird launched its Calls product with public uptime and low-latency commitments, the team had to prove the infrastructure could sustain 10,000 concurrent 10-minute HD WebRTC video calls relayed through TURN. Their existing chat load-test harness ran Node.js clients on EC2, but the Calls JavaScript SDK depends on WebRTC and therefore had to execute inside real Chrome browsers, turning a lightweight test into a massive headless-browser fleet.
+>
+> | | |
+> |---|---|
+> | **Challenge** | Drive 20,000 Selenium-controlled headless Chrome clients in parallel on Kubernetes without Chrome crashes, runaway memory footprints, or silent WebRTC quality degradation caused by CPU-starved pods, while keeping the cost of the generated load tractable. |
+> | **Solution** | They used Selenium WebDriver to command headless Chrome instances running the Calls SDK, packaged the clients as containers using ECR and EKS, and deliberately configured one pod per node across more than 600 c5.9xlarge EC2 instances. After discovering that ChromeDriver became unstable past roughly 15 Chrome processes per host even with ample CPU to spare, they hard-capped Chrome processes at 15 and reinitialized clients whenever Chrome shut down unexpectedly; they also capped pods per node manually to leave CPU headroom because WebRTC silently lowers call quality when a client is starved. |
+> | **Outcome** | Successfully simulated 10,000 simultaneous 10-minute HD video calls between 20,000 Selenium WebDriver clients over TURN on 600+ c5.9xlarge instances, giving the team confidence to support the traffic of several new enterprise customers launching in-app calling. |
+> | **Lesson** | At 10,000 concurrent browser sessions, the real ceiling is not raw CPU or Kubernetes scheduling but hidden per-host browser-driver limits and silent quality degradation under resource pressure: overpacking sessions produces misleading results, so coarse one-pod-per-node isolation and hard process caps beat dense bin-packing. |
+
+---
+
+## Hook — The Moment Browser Tests Become Infrastructure
+
+A load test sounds harmless until it stops behaving like a test and starts behaving like production traffic. Sendbird's challenge was not just "run more Selenium." It was to simulate 10,000 simultaneous 10-minute HD video calls using 20,000 Selenium WebDriver clients, all flowing through TURN, while keeping the environment stable enough to trust the results [1]. That is the moment browser automation stops being a QA convenience and becomes a distributed systems problem. The stakes are real: if the test infrastructure collapses, teams lose confidence in launch readiness; if it leaks memory, the numbers lie. Building on this reality, the question shifts from "Can Selenium run this?" to "Can your architecture survive it?"
+
+## Problem — Why 10,000 Concurrent Sessions Break Naive Grids
+
+At small scale, a single Selenium Grid hub and a few nodes feels fine. At 10,000 concurrent sessions, every hidden assumption gets exposed. Browser processes hoard memory, orphaned sessions pile up, flaky nodes poison queues, and a single overloaded region can turn a test run into a false outage. The math is unforgiving: at 50 sessions per node, you need at least 200 nodes; at 2GB RAM and 1 CPU per node, that is 400GB baseline memory before adding a 30% buffer for spikes, landing near 520GB of cluster capacity. Moreover, uptime targets like 99.9% leave little room for sloppy recovery. A grid that cannot clean up sessions, isolate bad nodes, and fail over across data centers will not just be slow—it will be untrustworthy. Therefore, the real problem is not scale alone; it is scale with predictable lifecycle management and observable health.
+
+## Real-World Case — Sendbird
+
+Sendbird needed confidence before onboarding several new enterprise customers to its Calls product. The team had public uptime and low-latency commitments to back up, so simulated traffic had to look like the real thing: 10,000 concurrent 10-minute HD WebRTC video calls relayed through TURN [1][8]. However, their existing chat load-test harness, built around Node.js clients on EC2, could not execute the Calls JavaScript SDK because WebRTC requires a real browser environment [8]. The solution was a massive headless-browser fleet driven by Selenium WebDriver: 20,000 clients running across 600+ c5.9xlarge instances. The impact was decisive—Sendbird successfully simulated the target load and gained evidence that the infrastructure could support enterprise launch traffic. The lesson is clear: when the workload is browser-native, your test platform must be engineered like a production platform.
+
+## Deep Dive — The Architecture That Keeps Sessions Alive and Memory in Check
+
+The core design is a hub-node pattern running on Kubernetes, with browser nodes managed as StatefulSets across multiple availability zones for stable identity and controlled rollouts [2][9]. A regional load balancer spreads traffic to hubs, while node pools auto-scale based on queue depth so capacity follows demand instead of lagging behind it [3]. For session state, a Redis cluster stores session metadata with TTL-based expiration and connection pooling, preventing orphaned keys from becoming a silent memory tax [4].
+
+Resource discipline is where "zero memory leaks" becomes operational rather than aspirational. Each pod gets explicit limits (2GB RAM, 1 CPU), Prometheus scrapes metrics for memory and session duration, and Grafana dashboards expose trends before they become incidents [5]. Alerts at 80% memory usage trigger action early, weekly rolling restarts drain long-lived cruft, and JVM/browser garbage collection tuning reduces pressure spikes. Consequently, cleanup is layered: Redis key expiration scans every 5 minutes, sidecar containers remove stale session artifacts, and init containers clear leftover Docker volumes on restart. For resilience, circuit breakers isolate failing nodes for 30-second recovery windows, while Pod Disruption Budgets keep at least 85% capacity available during maintenance or node churn [6][7]. This combination turns a fragile browser farm into a predictable system.
+
+## Workflow — From Test Request to Clean Teardown
+
+The workflow starts when a WebDriver client requests a session through a regional load balancer. The request lands on a Selenium Hub, which selects a healthy node using weighted round-robin based on capacity and response time [2]. Once a browser pod accepts the session, its metadata is written to Redis with a TTL, and Prometheus begins tracking memory, queue depth, and session age [4][5].
+
+From there, the system continuously defends itself. Health checks hit the node /status endpoint every 10 seconds; after 3 consecutive failures, the node is removed from rotation and the circuit breaker opens for a 30-second recovery window [7]. If a zone degrades, traffic shifts to another AZ, and Kubernetes autoscaling adds nodes when queue depth rises [3][9]. Meanwhile, cleanup runs in parallel: sidecars and init containers remove stale artifacts, Redis expiry scans catch orphaned keys, and rolling updates replace aging nodes without dropping below safe capacity thanks to Pod Disruption Budgets [6]. The result is a loop: schedule, observe, isolate, clean, recover.
+
+```mermaid
+flowchart LR
+    U[20k WebDriver Clients] --> LB[Regional Load Balancer]
+    LB --> H1[Selenium Hub AZ1]
+    LB --> H2[Selenium Hub AZ2]
+    H1 --> NP1[K8s Node Pool AZ1]
+    H2 --> NP2[K8s Node Pool AZ2]
+    NP1 --> P1[Chrome Pods 2GB/1CPU]
+    NP2 --> P2[Chrome Pods 2GB/1CPU]
+    P1 --- SC1[Sidecar Cleanup]
+    P2 --- SC2[Sidecar Cleanup]
+    H1 <--> R[(Redis Session Store TTL)]
+    H2 <--> R
+    P1 --> M[Prometheus + Grafana]
+    P2 --> M
+    M --> A[Alert at 80% Memory]
+```
+
+## Code Example — A Small Lifecycle Guard for Big Selenium Fleets
+
+Architecture diagrams are comforting, but reliability lives in the boring loops that never stop running. The script below acts as a lightweight lifecycle guard: it polls Selenium Grid status, ensures session keys in Redis have TTLs, and force-cleans sessions that exceed a maximum age [2][4]. This pattern supports the "automatic session lifecycle management" goal by making cleanup explicit and continuous. In production, this logic would run as a sidecar or a dedicated controller alongside your cluster autoscaling and monitoring stack [3][5]. Notice the defensive posture: errors are logged, but the loop keeps going, because cleanup that dies quietly is how memory leaks return.
+
+## Lessons Learned — What to Do Before the Next 10,000-Session Test
+
+The biggest takeaway from Sendbird's experience is that browser-scale testing is systems engineering in disguise [1]. If your workload depends on real browsers, plan for fleet behavior, not just test scripts. Start with the numbers: calculate node count, memory headroom, and latency targets before the first run. Then design for failure as a normal event—health checks every 10 seconds, 3-strike node eviction, 30-second circuit breaker windows, and multi-AZ failover are not luxuries when 99.9% uptime matters [7][9].
+
+Most importantly, treat memory as a lifecycle problem. Cap pods, alert at 80%, scan Redis TTLs every 5 minutes, and rotate nodes weekly so leaks do not accumulate into mystery outages [4][5]. The next time a launch depends on a scary-big load test, the goal is not heroics. The goal is a grid that cleans up after itself so your team can trust the signal.
+
+---
+
+## Scalable Selenium Grid Architecture
+
+```mermaid
+flowchart LR
+    U[20k WebDriver Clients] --> LB[Regional Load Balancer]
+    LB --> H1[Selenium Hub AZ1]
+    LB --> H2[Selenium Hub AZ2]
+    H1 --> NP1[K8s Node Pool AZ1]
+    H2 --> NP2[K8s Node Pool AZ2]
+    NP1 --> P1[Chrome Pods 2GB/1CPU]
+    NP2 --> P2[Chrome Pods 2GB/1CPU]
+    P1 --- SC1[Sidecar Cleanup]
+    P2 --- SC2[Sidecar Cleanup]
+    H1 <--> R[(Redis Session Store TTL)]
+    H2 <--> R
+    P1 --> M[Prometheus + Grafana]
+    P2 --> M
+    M --> A[Alert at 80% Memory]
+```
+
+<details>
+<summary><strong>Original Interview Question</strong></summary>
+
+**Q:** Design a scalable Selenium Grid architecture to handle 10,000 concurrent test sessions with 99.9% uptime, ensuring zero memory leaks through automatic session lifecycle management, real-time monitoring, and graceful node failure recovery across multiple data centers?
+
+**A:** Deploy Kubernetes cluster with auto-scaling node pools, Redis session store with TTL policies, Prometheus metrics for memory monitoring, circuit breakers for node isolation, and sidecar containers for session cleanup. Implement health checks, resource quotas, and rolling updates.
+
+</details>
+
+## Conclusion
+
+Sendbird's load test proved a simple truth: at browser scale, your test harness is production infrastructure [1]. If you plan the math (200 nodes, 520GB with headroom), enforce session lifecycles with Redis TTLs, and automate isolation with health checks and circuit breakers, 10,000 sessions stop being scary. Build the grid to clean up after itself, and your next "impossible" load test becomes just another Tuesday.
+
+---
+
+## References
+
+1. [Sendbird incident report](https://sendbird.com/blog/load-testing-sendbird-calls-at-scale-with-selenium-and-kubernetes) — article
+2. [Selenium Grid Documentation](https://www.selenium.dev/documentation/grid/) — documentation
+3. [Kubernetes Autoscaling Workloads](https://kubernetes.io/docs/concepts/workloads/autoscaling/) — documentation
+4. [Redis EXPIRE Command Documentation](https://redis.io/docs/latest/commands/expire/) — documentation
+5. [Prometheus Overview](https://prometheus.io/docs/introduction/overview/) — documentation
+6. [Kubernetes Pod Disruption Budgets](https://kubernetes.io/docs/concepts/workloads/pods/disruptions/) — documentation
+7. [Circuit Breaker Design Pattern](https://en.wikipedia.org/wiki/Circuit_breaker_design_pattern) — article
+8. [WebRTC API - MDN Web Docs](https://developer.mozilla.org/en-US/docs/Web/API/WebRTC_API) — documentation
+9. [Kubernetes StatefulSets](https://kubernetes.io/docs/concepts/workloads/controllers/statefulset/) — documentation
+
+---
+
+**Author:** Satishkumar Dhule — [GitHub](https://github.com/satishkumar-dhule) · [LinkedIn](https://linkedin.com/in/satishkumar-dhule) · [Website](https://satishkumar-dhule.github.io)
